@@ -1,5 +1,5 @@
 [Unit]
-Description=Check stable public releases of dockd
+Description=Check stable public releases of BloodFleet
 
 [Timer]
 OnBootSec=5min

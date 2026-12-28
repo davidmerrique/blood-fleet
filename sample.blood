@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 priv struct Manifest {
     next: i64 = 0,
@@ -68,7 +68,7 @@ priv fn matched_digest(image: str, digests: str) -> str {
 }
 
 // Probe at most one distinct image per tick. All subscribers share the result.
-priv fn audit_service(mut state: Collector, mut svc: dockd_ui.ServiceView, current: str, auto: bool)
+priv fn audit_service(mut state: Collector, mut svc: blood_fleet_ui.ServiceView, current: str, auto: bool)
     needs { RegistryCheck, std.sys.Clock }
 {
     let image = svc.image.clone()
@@ -105,7 +105,7 @@ priv fn audit_service(mut state: Collector, mut svc: dockd_ui.ServiceView, curre
     svc.comparison = "Running   $current\nUpstream  ${result.digest}"
 }
 
-priv fn tail_lines(containers: Vec<dockd_ui.ContainerSummary>) -> str needs { std.sys.Process } {
+priv fn tail_lines(containers: Vec<blood_fleet_ui.ContainerSummary>) -> str needs { std.sys.Process } {
     let lines: Vec<str> = []
     for c in containers {
         let cmd = std.sys.Command { program: "docker", args: ["logs", "--tail", "100", "--timestamps", c.name.clone()],
@@ -150,16 +150,16 @@ priv fn inventory(root: str, h: HostTarget) -> Sample
         if !(h is .Primary) && spec.name != name && spec.name != "agents" { continue }
         if !safe_target(spec.name) || spec.has_sibling_compose { fail invalid() }
         let dir = std.path.join(std.path.join(root, stack_subdir(root, h)), spec.name)
-        let services: Vec<dockd_ui.ServiceView> = []
+        let services: Vec<blood_fleet_ui.ServiceView> = []
         for s in spec.services {
-            services.push(dockd_ui.ServiceView { name: s.name.clone(), image: s.image.clone(), policy: s.policy.label() })
+            services.push(blood_fleet_ui.ServiceView { name: s.name.clone(), image: s.image.clone(), policy: s.policy.label() })
         }
         for f in lint_stack(spec, item.raw_yaml) {
-            report.lint.push(dockd_ui.LintItemView { host: name.clone(), stack: spec.name.clone(),
+            report.lint.push(blood_fleet_ui.LintItemView { host: name.clone(), stack: spec.name.clone(),
                 service: f.service.clone(), severity: if f.severity is .Error { "error" } else { "warn" },
                 rule: f.rule.clone(), message: f.message.clone() })
         }
-        report.stacks.push(dockd_ui.StackView { host: name.clone(), name: spec.name.clone(),
+        report.stacks.push(blood_fleet_ui.StackView { host: name.clone(), name: spec.name.clone(),
             compose_file: spec.compose_file.clone(), auto_update: spec.auto_update, services,
             containers: ComposeExec.compose_ps_summary(dir)? })
     }
@@ -181,9 +181,9 @@ priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sam
     }
     let (stats, info, digests) = inspect_docker(names)?
     state.probed = false
-    let rows: Vec<dockd_ui.StackView> = []
+    let rows: Vec<blood_fleet_ui.StackView> = []
     for st in report.stacks {
-        let containers: Vec<dockd_ui.ContainerSummary> = []
+        let containers: Vec<blood_fleet_ui.ContainerSummary> = []
         for item in st.containers {
             let c = item.clone()
             let f = (info.get(c.name) ?? "").split("|")
@@ -200,7 +200,7 @@ priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sam
             }
             containers.push(move c)
         }
-        let services: Vec<dockd_ui.ServiceView> = []
+        let services: Vec<blood_fleet_ui.ServiceView> = []
         for declared in st.services {
             let svc = declared.clone()
             let current = ""
@@ -215,10 +215,10 @@ priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sam
             services.push(move svc)
         }
         if state.watch.contains(st.name) {
-            report.logs.push(dockd_ui.LogsResponse { queued: false, command_id: 0, host: h.name(),
+            report.logs.push(blood_fleet_ui.LogsResponse { queued: false, command_id: 0, host: h.name(),
                 stack: st.name.clone(), logs: tail_lines(containers) })
         }
-        rows.push(dockd_ui.StackView { containers, services, ..st.clone() })
+        rows.push(blood_fleet_ui.StackView { containers, services, ..st.clone() })
     }
     report.stacks = move rows
     if h is .Primary { report.nightly = nightly(p, report.stacks) ?? "Nightly journal unavailable" }

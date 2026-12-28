@@ -1,11 +1,11 @@
 [Unit]
-Description=dockd one-shot inventory for @HOST@
+Description=BloodFleet one-shot inventory for @HOST@
 After=docker.service
 
 [Service]
 Type=oneshot
 WorkingDirectory=@ROOT@
-ExecStart=@ROOT@/dockd report --host @HOST@
+ExecStart=@ROOT@/blood-fleet report --host @HOST@
 StandardOutput=truncate:@ROOT@/report.json
 StandardError=journal
 TimeoutStartSec=60

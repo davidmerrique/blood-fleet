@@ -1,23 +1,23 @@
-namespace dockd
+namespace blood_fleet
 
 /// Disposable local journal capability backed by `bsqlite`.
 /// Stores pre-update digest snapshots (enabling rollback on floating tags) and audit runs.
 pub service Journal {
-    fn record_snapshot(host: HostTarget, stack: str, entries: Vec<dockd_ui.ServiceDigest>) fails { OpsError };
-    fn latest_snapshot(host: HostTarget, stack: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError };
+    fn record_snapshot(host: HostTarget, stack: str, entries: Vec<blood_fleet_ui.ServiceDigest>) fails { OpsError };
+    fn latest_snapshot(host: HostTarget, stack: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError };
     fn record_run(host: HostTarget, stack: str, outcome: str, detail: str) fails { OpsError };
-    fn recent_runs(host: HostTarget, limit: u64) -> Vec<dockd_ui.RunRecord> fails { OpsError };
+    fn recent_runs(host: HostTarget, limit: u64) -> Vec<blood_fleet_ui.RunRecord> fails { OpsError };
 }
 
 /// Disposable coordination store for outbound CT agents (heartbeats + command queue).
 pub service AgentStore {
     fn upsert_heartbeat(host: HostTarget, status_json: str) fails { OpsError };
-    fn list_heartbeats() -> Vec<dockd_ui.AgentHeartbeat> fails { OpsError };
+    fn list_heartbeats() -> Vec<blood_fleet_ui.AgentHeartbeat> fails { OpsError };
     fn enqueue_command(host: HostTarget, action: str, stack: str, apply: bool) -> i64 fails { OpsError };
-    fn claim_next_command(host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError };
+    fn claim_next_command(host: HostTarget) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError };
     fn complete_command(id: i64, ok: bool, output: str) fails { OpsError };
-    fn get_command(id: i64) -> Option<dockd_ui.AgentCommand> fails { OpsError };
-    fn recent_commands(limit: u64) -> Vec<dockd_ui.AgentCommand> fails { OpsError };
+    fn get_command(id: i64) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError };
+    fn recent_commands(limit: u64) -> Vec<blood_fleet_ui.AgentCommand> fails { OpsError };
 }
 
 priv fn init_journal_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { OpsError } {
@@ -115,7 +115,7 @@ priv fn txt(s: str) -> bsqlite.OwnedVal {
 
 /// Live `Journal` layer backed by Blood's native `bsqlite` engine.
 pub layer BsqliteJournal(db_path: str): Journal needs { std.sys.Fs, std.sys.Clock } {
-    fn record_snapshot(host: HostTarget, stack: str, entries: Vec<dockd_ui.ServiceDigest>) fails { OpsError } {
+    fn record_snapshot(host: HostTarget, stack: str, entries: Vec<blood_fleet_ui.ServiceDigest>) fails { OpsError } {
         let db = open_journal_db(db_path)?
         defer bsqlite.Database.close(move db)
         let now = std.sys.Clock.wall().ns
@@ -140,7 +140,7 @@ pub layer BsqliteJournal(db_path: str): Journal needs { std.sys.Fs, std.sys.Cloc
         }
     }
 
-    fn latest_snapshot(host: HostTarget, stack: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+    fn latest_snapshot(host: HostTarget, stack: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError } {
         let db = open_journal_db(db_path)?
         defer bsqlite.Database.close(move db)
         let ts_params: Vec<bsqlite.OwnedVal> = [txt(host.name()), txt(stack)]
@@ -171,9 +171,9 @@ pub layer BsqliteJournal(db_path: str): Journal needs { std.sys.Fs, std.sys.Cloc
         } catch {
             err => fail OpsError { op: "journal_latest_snapshot", detail: "$err" }
         }
-        let out: Vec<dockd_ui.ServiceDigest> = []
+        let out: Vec<blood_fleet_ui.ServiceDigest> = []
         for i in 0..rows.len() {
-            out.push(dockd_ui.ServiceDigest {
+            out.push(blood_fleet_ui.ServiceDigest {
                 service: cell_text(rows, i, 0),
                 image_ref: cell_text(rows, i, 1),
                 repo_digest: cell_text(rows, i, 2),
@@ -204,7 +204,7 @@ pub layer BsqliteJournal(db_path: str): Journal needs { std.sys.Fs, std.sys.Cloc
         }
     }
 
-    fn recent_runs(host: HostTarget, limit: u64) -> Vec<dockd_ui.RunRecord> fails { OpsError } {
+    fn recent_runs(host: HostTarget, limit: u64) -> Vec<blood_fleet_ui.RunRecord> fails { OpsError } {
         let db = open_journal_db(db_path)?
         defer bsqlite.Database.close(move db)
         let params: Vec<bsqlite.OwnedVal> = [txt(host.name()), .Int(limit.to_i64())]
@@ -216,9 +216,9 @@ pub layer BsqliteJournal(db_path: str): Journal needs { std.sys.Fs, std.sys.Cloc
         } catch {
             err => fail OpsError { op: "journal_recent_runs", detail: "$err" }
         }
-        let out: Vec<dockd_ui.RunRecord> = []
+        let out: Vec<blood_fleet_ui.RunRecord> = []
         for i in 0..rows.len() {
-            out.push(dockd_ui.RunRecord {
+            out.push(blood_fleet_ui.RunRecord {
                 recorded_at_ns: cell_i64(rows, i, 0),
                 host: cell_text(rows, i, 1),
                 stack: cell_text(rows, i, 2),
@@ -230,8 +230,8 @@ pub layer BsqliteJournal(db_path: str): Journal needs { std.sys.Fs, std.sys.Cloc
     }
 }
 
-priv fn row_to_command(rows: bsqlite.RowSet, i: u64) -> dockd_ui.AgentCommand {
-    dockd_ui.AgentCommand {
+priv fn row_to_command(rows: bsqlite.RowSet, i: u64) -> blood_fleet_ui.AgentCommand {
+    blood_fleet_ui.AgentCommand {
         id: cell_i64(rows, i, 0),
         created_at_ns: cell_i64(rows, i, 1),
         host: cell_text(rows, i, 2),
@@ -266,7 +266,7 @@ pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sy
         }
     }
 
-    fn list_heartbeats() -> Vec<dockd_ui.AgentHeartbeat> fails { OpsError } {
+    fn list_heartbeats() -> Vec<blood_fleet_ui.AgentHeartbeat> fails { OpsError } {
         let db = open_journal_db(db_path)?
         defer bsqlite.Database.close(move db)
         let rows = try {
@@ -274,9 +274,9 @@ pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sy
         } catch {
             err => fail OpsError { op: "agent_hb_list", detail: "$err" }
         }
-        let out: Vec<dockd_ui.AgentHeartbeat> = []
+        let out: Vec<blood_fleet_ui.AgentHeartbeat> = []
         for i in 0..rows.len() {
-            out.push(dockd_ui.AgentHeartbeat {
+            out.push(blood_fleet_ui.AgentHeartbeat {
                 host: cell_text(rows, i, 0),
                 seen_at_ns: cell_i64(rows, i, 1),
                 status_json: cell_text(rows, i, 2),
@@ -310,7 +310,7 @@ pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sy
         db.last_insert_rowid()
     }
 
-    fn claim_next_command(host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
+    fn claim_next_command(host: HostTarget) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError } {
         let db = open_journal_db(db_path)?
         defer bsqlite.Database.close(move db)
         let params: Vec<bsqlite.OwnedVal> = [txt(host.name()), txt("pending")]
@@ -332,7 +332,7 @@ pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sy
         } catch {
             err => fail OpsError { op: "agent_cmd_claim_upd", detail: "$err" }
         }
-        .Some(dockd_ui.AgentCommand { status: "running", ..cmd })
+        .Some(blood_fleet_ui.AgentCommand { status: "running", ..cmd })
     }
 
     fn complete_command(id: i64, ok: bool, output: str) fails { OpsError } {
@@ -347,7 +347,7 @@ pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sy
         }
     }
 
-    fn get_command(id: i64) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
+    fn get_command(id: i64) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError } {
         let db = open_journal_db(db_path)?
         defer bsqlite.Database.close(move db)
         let params: Vec<bsqlite.OwnedVal> = [.Int(id)]
@@ -365,7 +365,7 @@ pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sy
         .Some(row_to_command(rows, 0))
     }
 
-    fn recent_commands(limit: u64) -> Vec<dockd_ui.AgentCommand> fails { OpsError } {
+    fn recent_commands(limit: u64) -> Vec<blood_fleet_ui.AgentCommand> fails { OpsError } {
         let db = open_journal_db(db_path)?
         defer bsqlite.Database.close(move db)
         let params: Vec<bsqlite.OwnedVal> = [.Int(limit.to_i64())]
@@ -377,7 +377,7 @@ pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sy
         } catch {
             err => fail OpsError { op: "agent_cmd_recent", detail: "$err" }
         }
-        let out: Vec<dockd_ui.AgentCommand> = []
+        let out: Vec<blood_fleet_ui.AgentCommand> = []
         for i in 0..rows.len() {
             out.push(row_to_command(rows, i))
         }

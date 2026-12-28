@@ -6,11 +6,11 @@ test "$(id -u)" = 0
 cd "$(dirname "$0")"
 command -v gh >/dev/null
 gh attestation verify --help | grep -q -- '--source-ref'
-test -s /etc/dockd-domain
-test -s /etc/dockd/update-repository
-test -x /opt/dockd/current/dockd
-/opt/dockd/current/dockd self-update
-install -m 644 dockd-update.service dockd-update.timer /etc/systemd/system/
-touch /etc/dockd/public-updates
+test -s /etc/blood-fleet-domain
+test -s /etc/blood-fleet/update-repository
+test -x /opt/blood-fleet/current/blood-fleet
+/opt/blood-fleet/current/blood-fleet self-update
+install -m 644 blood-fleet-update.service blood-fleet-update.timer /etc/systemd/system/
+touch /etc/blood-fleet/public-updates
 systemctl daemon-reload
-systemctl enable --now dockd-update.timer
+systemctl enable --now blood-fleet-update.timer

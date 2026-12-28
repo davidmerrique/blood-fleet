@@ -1,4 +1,4 @@
-namespace dockd_ui
+namespace blood_fleet_ui
 
 // Small stroked symbols share a 24-unit grid. Labels live on the controls.
 priv fn icon(name: str, mut v: web.View<Msg>) {

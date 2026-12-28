@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 /// A transaction file is written before the fast-forward. A crash or failed
 /// health check replays the same target until all its projects have converged.

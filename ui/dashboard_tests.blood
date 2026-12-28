@@ -1,4 +1,4 @@
-namespace dockd_ui
+namespace blood_fleet_ui
 
 priv fn sample_overview() -> OverviewResponse {
     OverviewResponse {
@@ -50,7 +50,7 @@ test "blood-web SSR renders stacks, island markers, and zero user-written JS" {
     assert html.contains("docs")
     assert html.contains("ghcr.io/example/docs:latest")
     assert html.contains("Agent seen")
-    assert html.contains("/assets/dockd-ui.wasm")
+    assert html.contains("/assets/blood-fleet-ui.wasm")
     assert html.contains("/assets/blood-dom.min.js")
     assert html.contains("data-bw-island")
     assert !html.contains("<textarea")

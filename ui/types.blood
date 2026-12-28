@@ -1,6 +1,6 @@
-namespace dockd_ui
+namespace blood_fleet_ui
 
-// Shared wire DTOs compiled into BOTH the native `dockd` server/agent AND the `dockd-ui.wasm` browser island.
+// Shared wire DTOs compiled into BOTH the native `blood-fleet` server/agent AND the `blood-fleet-ui.wasm` browser island.
 
 @derive(Eq, Show, std.Json)
 pub struct ContainerSummary {

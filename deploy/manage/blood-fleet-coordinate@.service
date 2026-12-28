@@ -1,0 +1,15 @@
+[Unit]
+Description=BloodFleet Git and image coordinator (%i)
+After=docker.service network-online.target
+ConditionPathExists=/etc/blood-fleet/enable-management
+
+[Service]
+Type=oneshot
+Environment=BLOOD_FLEET_MODE=manage
+EnvironmentFile=-/etc/blood-fleet/notifications.env
+StateDirectory=blood-fleet-control
+UMask=0077
+PrivateTmp=yes
+ExecStartPre=/bin/sh -ec 'for unit in stacks-sync.timer stacks-update.timer stacks-sync.service stacks-update.service; do test "$(systemctl show -p ActiveState --value "$unit")" = inactive; done'
+ExecStart=/usr/bin/flock -w 600 /run/blood-fleet-coordinate.lock /opt/blood-fleet/current/blood-fleet coordinate %i --repo /srv/compose --db /var/lib/blood-fleet-control/history.db --apply
+TimeoutStartSec=45min

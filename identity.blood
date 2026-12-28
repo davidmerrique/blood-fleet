@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 // The same canonical HTTPS hostname is used by enrollment, WebAuthn and reporting.
 priv fn valid_domain(value: str) -> bool {
@@ -13,7 +13,7 @@ priv fn valid_domain(value: str) -> bool {
 }
 
 priv fn domain() -> str needs { std.sys.Env, std.sys.Fs } {
-    let value = std.sys.Env.var("DOCKD_DOMAIN") ?? (read_text("/etc/dockd-domain") ?? "").trim()
+    let value = std.sys.Env.var("BLOOD_FLEET_DOMAIN") ?? (read_text("/etc/blood-fleet-domain") ?? "").trim()
     if valid_domain(value) { value } else { "" }
 }
 
@@ -38,9 +38,9 @@ priv struct Paths {
 
 priv fn paths(assets: str) -> Paths needs { std.sys.Env, std.sys.Fs } {
     Paths {
-        state: std.sys.Env.var("STATE_DIRECTORY") ?? "/var/lib/dockd",
-        runtime: std.sys.Env.var("RUNTIME_DIRECTORY") ?? "/run/dockd",
-        keys: std.sys.Env.var("CREDENTIALS_DIRECTORY") ?? "/etc/dockd",
+        state: std.sys.Env.var("STATE_DIRECTORY") ?? "/var/lib/blood-fleet",
+        runtime: std.sys.Env.var("RUNTIME_DIRECTORY") ?? "/run/blood-fleet",
+        keys: std.sys.Env.var("CREDENTIALS_DIRECTORY") ?? "/etc/blood-fleet",
         assets: assets.clone(), authority: domain(),
     }
 }
@@ -113,7 +113,7 @@ priv fn owner(p: Paths) -> Owner needs { std.sys.Fs } fails { OpsError } {
 priv fn authenticated(p: Paths, cookies: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     for item in cookies.split(";") {
         let fields = item.trim().split("=")
-        if fields.len() != 2 || fields[0] != "__Host-dockd" || !is_nonce(fields[1]) { continue }
+        if fields.len() != 2 || fields[0] != "__Host-blood-fleet" || !is_nonce(fields[1]) { continue }
         let path = "${p.runtime}/session-${fields[1]}"
         if age(path) >= 43200 { return false }
         return try { secret_matches(read_text(path)?, owner(p)?.epoch) } catch { OpsError { .. } => false }
@@ -148,7 +148,7 @@ priv fn begin_auth(p: Paths, body: str) -> http.Response
     put_text("${p.runtime}/challenge-$id", "$kind $challenge")?
     let opts = if signup {
         let user = nonce()?
-        "{\"rp\":{\"id\":\"${p.authority}\",\"name\":\"dockd\"},\"user\":{\"id\":\"$user\",\"name\":\"Owner\",\"displayName\":\"Owner\"},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}],\"authenticatorSelection\":{\"residentKey\":\"required\",\"userVerification\":\"required\"},\"attestation\":\"none\""
+        "{\"rp\":{\"id\":\"${p.authority}\",\"name\":\"BloodFleet\"},\"user\":{\"id\":\"$user\",\"name\":\"Owner\",\"displayName\":\"Owner\"},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}],\"authenticatorSelection\":{\"residentKey\":\"required\",\"userVerification\":\"required\"},\"attestation\":\"none\""
     } else {
         "{\"rpId\":\"${p.authority}\",\"userVerification\":\"required\""
     }
@@ -246,5 +246,5 @@ priv fn finish_auth(p: Paths, body: str) -> http.Response
     let sid = nonce()?
     put_text("${p.runtime}/session-$sid", key.epoch)?
     http.Response.ok("{\"ok\":true}").with_content_type("application/json")
-        .with_header("Set-Cookie", "__Host-dockd=$sid; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Strict")
+        .with_header("Set-Cookie", "__Host-blood-fleet=$sid; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Strict")
 }

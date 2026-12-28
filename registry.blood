@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 /// Parsed OCI registry coordinates for manifest digest probing.
 @derive(Eq, Show)
@@ -326,7 +326,7 @@ priv fn fetch_bearer_token(challenge: BearerChallenge, ghcr_token: Option<str>) 
         if ghcr_token is .Some(pat) {
             if !pat.is_empty() {
                 args.push("-u")
-                args.push("dockd:$pat")
+                args.push("blood-fleet:$pat")
             }
         }
     }
@@ -351,7 +351,7 @@ pub layer CurlRegistryCheck: RegistryCheck needs { std.sys.Process, std.sys.Env 
             let .Some(chal) = parse_bearer_challenge(www) else {
                 return .Error { detail: "unsupported auth challenge: $www" }
             }
-            let ghcr_pat = std.sys.Env.var("DOCKD_GHCR_TOKEN")
+            let ghcr_pat = std.sys.Env.var("BLOOD_FLEET_GHCR_TOKEN")
             let .Some(tok) = fetch_bearer_token(chal, ghcr_pat) else {
                 return .Error { detail: "failed to obtain registry bearer token for ${oci.registry}/${oci.repo}" }
             }

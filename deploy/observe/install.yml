@@ -6,7 +6,7 @@
   vars:
     bundle: "{{ playbook_dir }}/../.."
     release: "{{ lookup('file', playbook_dir + '/../../VERSION') | trim }}"
-    destination: "/opt/dockd/releases/{{ release }}"
+    destination: "/opt/blood-fleet/releases/{{ release }}"
     guests:
       - { id: "{{ worker_a_id }}", host: worker-a }
       - { id: "{{ worker_b_id }}", host: worker-b }
@@ -21,9 +21,9 @@
     - name: Validate the private HTTPS hostname
       ansible.builtin.assert:
         that:
-          - dockd_domain is defined
-          - dockd_domain | length <= 253
-          - dockd_domain is match('^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
+          - blood_fleet_domain is defined
+          - blood_fleet_domain | length <= 253
+          - blood_fleet_domain is match('^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
     - name: Validate version before using release paths
       ansible.builtin.assert:
         that: release is match('^v[0-9]+[.][0-9]+[.][0-9]+$')
@@ -40,7 +40,7 @@
         set -eu
         test "$(hostname -s)" = primary
         for tool in openssl curl docker; do command -v "$tool"; done
-        test ! -e /var/lib/dockd/key.json || test -s /var/lib/dockd/owner.json
+        test ! -e /var/lib/blood-fleet/key.json || test -s /var/lib/blood-fleet/owner.json
         test -d /srv/compose/stacks
         mountpoint -q /mnt/shared
         systemctl is-active docker
@@ -64,7 +64,7 @@
       block:
         - name: Create unprivileged gateway account
           ansible.builtin.user:
-            name: dockd
+            name: blood-fleet
             system: true
             shell: /usr/sbin/nologin
             create_home: false
@@ -72,10 +72,10 @@
           ansible.builtin.shell: |
             set -eu
             install -d -m 755 {{ destination }}/assets {{ destination }}/deploy/observe
-            install -d -m 700 /etc/dockd
+            install -d -m 700 /etc/blood-fleet
             umask 077
             for host in primary worker-a worker-b worker-c; do
-              test -s /etc/dockd/$host || openssl rand -hex 32 > /etc/dockd/$host
+              test -s /etc/blood-fleet/$host || openssl rand -hex 32 > /etc/blood-fleet/$host
             done
         - name: Install dashboard and collector
           ansible.builtin.copy:
@@ -83,34 +83,34 @@
             dest: "{{ destination }}/{{ item }}"
             mode: preserve
             backup: true
-          loop: [dockd, LICENSE, THIRD-PARTY-NOTICES.md, assets/, deploy/observe/]
+          loop: [blood-fleet, LICENSE, THIRD-PARTY-NOTICES.md, assets/, deploy/observe/]
         - name: Confirm that the new binary identifies the expected version
-          ansible.builtin.shell: test "$({{ destination }}/dockd version)" = "{{ release }}"
+          ansible.builtin.shell: test "$({{ destination }}/blood-fleet version)" = "{{ release }}"
           changed_when: false
         - name: Install the WebAuthn domain on the primary
           when: not (stage_only | default(false) | bool)
           ansible.builtin.copy:
-            content: "{{ dockd_domain }}"
-            dest: /etc/dockd-domain
+            content: "{{ blood_fleet_domain }}"
+            dest: /etc/blood-fleet-domain
             owner: root
             mode: "0644"
         - name: Activate the gateway and local collector
           when: not (stage_only | default(false) | bool)
           ansible.builtin.shell: |
             set -eu
-            cd /opt/dockd
+            cd /opt/blood-fleet
             ln -sfn releases/{{ release }} next
             mv -Tf next current
             install -m 644 current/deploy/observe/*.service /etc/systemd/system/
             systemctl daemon-reload
-            systemctl enable dockd.service dockd-sample.service
-            systemctl restart dockd.service dockd-sample.service
+            systemctl enable blood-fleet.service blood-fleet-sample.service
+            systemctl restart blood-fleet.service blood-fleet-sample.service
         - name: Allocate temporary private relay
           delegate_to: hypervisor
           ansible.builtin.tempfile:
             state: directory
             path: /var/tmp
-            prefix: dockd-install-
+            prefix: blood-fleet-install-
           register: relay
         - name: Relay the binary, license notices and collector unit
           delegate_to: hypervisor
@@ -118,12 +118,12 @@
             src: "{{ bundle }}/{{ item }}"
             dest: "{{ relay.path }}/{{ item | basename }}"
             mode: "0600"
-          loop: [dockd, LICENSE, THIRD-PARTY-NOTICES.md, deploy/observe/dockd-sample.service]
+          loop: [blood-fleet, LICENSE, THIRD-PARTY-NOTICES.md, deploy/observe/blood-fleet-sample.service]
         - name: Relay the WebAuthn domain for worker reports
           when: not (stage_only | default(false) | bool)
           delegate_to: hypervisor
           ansible.builtin.copy:
-            content: "{{ dockd_domain }}"
+            content: "{{ blood_fleet_domain }}"
             dest: "{{ relay.path }}/domain"
             mode: "0600"
         - name: Install a separate credential and outbound observer on each guest

@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 /// Target Docker host in the four-host deployment topology.
 @derive(Copy, Eq, Show)

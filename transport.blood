@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 priv fn send_sample(p: Paths, sample: Sample) -> WatchList
     needs { std.sys.Process, std.sys.Fs }
@@ -33,11 +33,11 @@ priv fn collector(opts: CliOpts) -> u8
     loop {
         let sample = try { collect(mut state, p, h, root)? } catch {
             OpsError { op, .. } => {
-                std.sys.Stdio.eprintln("dockd: inspection failed ($op)")
+                std.sys.Stdio.eprintln("blood-fleet: inspection failed ($op)")
                 empty_sample(hostname)
             }
             ComposeError { stack, .. } => {
-                std.sys.Stdio.eprintln("dockd: invalid project $stack")
+                std.sys.Stdio.eprintln("blood-fleet: invalid project $stack")
                 empty_sample(hostname)
             }
         }
@@ -50,7 +50,7 @@ priv fn collector(opts: CliOpts) -> u8
         } catch {
             OpsError { op, .. } => {
                 state.watch = []
-                std.sys.Stdio.eprintln("dockd: report failed ($op)")
+                std.sys.Stdio.eprintln("blood-fleet: report failed ($op)")
             }
         }
         let delay: i64 = if state.watch.is_empty() { 8000000000 } else { 1000000000 }

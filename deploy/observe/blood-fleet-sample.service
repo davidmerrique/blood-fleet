@@ -1,12 +1,12 @@
 [Unit]
-Description=dockd outbound observer
+Description=BloodFleet outbound observer
 After=docker.service network-online.target
 
 [Service]
-RuntimeDirectory=dockd-sample
-StateDirectory=dockd-sample
-LoadCredential=key:/etc/dockd/%H
-ExecStart=/opt/dockd/current/dockd sample
+RuntimeDirectory=blood-fleet-sample
+StateDirectory=blood-fleet-sample
+LoadCredential=key:/etc/blood-fleet/%H
+ExecStart=/opt/blood-fleet/current/blood-fleet sample
 Restart=on-failure
 RestartSec=6
 UMask=0077

@@ -60,7 +60,7 @@
           ansible.builtin.tempfile:
             state: directory
             path: /var/tmp
-            prefix: dockd-trial-
+            prefix: blood-fleet-trial-
           delegate_to: "{{ item }}"
           loop: [primary, hypervisor]
           register: scratch
@@ -73,8 +73,8 @@
 
         - name: Stage the Linux executable on the two SSH hosts
           ansible.builtin.copy:
-            src: "{{ bundle }}/dockd"
-            dest: "{{ item.path }}/dockd"
+            src: "{{ bundle }}/blood-fleet"
+            dest: "{{ item.path }}/blood-fleet"
             mode: '0700'
           delegate_to: "{{ item.item }}"
           loop: "{{ scratch.results }}"
@@ -108,7 +108,7 @@
             umask 077
             cd {{ root | quote }}
             token=$(openssl rand -hex 32)
-            printf 'DOCKD_AGENT_TOKEN=%s\n' "$token" > manager.env
+            printf 'BLOOD_FLEET_AGENT_TOKEN=%s\n' "$token" > manager.env
             printf 'Authorization: Bearer %s\n' "$token" > header
             sed "s|@ROOT@|$PWD|g" manager.service > {{ unit }}
             systemctl link --runtime "$PWD/{{ unit }}"
@@ -127,20 +127,20 @@
           ansible.builtin.shell: |
             set -eu
             id={{ item.id }}
-            dir=$(pct exec "$id" -- mktemp -d /var/tmp/dockd-trial-XXXXXXXX)
-            case "$dir" in /var/tmp/dockd-trial-????????) ;; *) exit 1;; esac
+            dir=$(pct exec "$id" -- mktemp -d /var/tmp/blood-fleet-trial-XXXXXXXX)
+            case "$dir" in /var/tmp/blood-fleet-trial-????????) ;; *) exit 1;; esac
             unit=${dir##*/}.service
             cleanup() {
               pct exec "$id" -- systemctl stop "$unit" 2>/dev/null || true
               pct exec "$id" -- systemctl reset-failed "$unit" 2>/dev/null || true
-              pct exec "$id" -- rm -f "/run/systemd/system/$unit" "$dir/report.json" "$dir/dockd" "$dir/$unit"
+              pct exec "$id" -- rm -f "/run/systemd/system/$unit" "$dir/report.json" "$dir/blood-fleet" "$dir/$unit"
               pct exec "$id" -- systemctl daemon-reload
               pct exec "$id" -- rmdir "$dir"
             }
             trap cleanup EXIT
             cd {{ relay | quote }}
             sed "s|@ROOT@|$dir|g;s|@HOST@|{{ item.host }}|g" agent.service > "$unit"
-            pct push "$id" dockd "$dir/dockd" --perms 0700
+            pct push "$id" blood-fleet "$dir/blood-fleet" --perms 0700
             pct push "$id" "$unit" "$dir/$unit" --perms 0600
             pct exec "$id" -- systemctl link --runtime "$dir/$unit" >&2
             pct exec "$id" -- systemctl start "$unit"
@@ -171,7 +171,7 @@
           no_log: true
 
         - name: Verify container coverage, observer UI, authentication and rejected operations
-          ansible.builtin.command: "{{ root }}/dockd verify live"
+          ansible.builtin.command: "{{ root }}/blood-fleet verify live"
           changed_when: false
           register: verification
 
@@ -200,7 +200,7 @@
           loop: "{{ scratch.results | default([]) }}"
           loop_control:
             label: "{{ item.item }}"
-          when: item.path is defined and item.path is match('^/var/tmp/dockd-trial-[a-zA-Z0-9_-]+$')
+          when: item.path is defined and item.path is match('^/var/tmp/blood-fleet-trial-[a-zA-Z0-9_-]+$')
 
         - name: Verify the original running containers
           ansible.builtin.shell: |

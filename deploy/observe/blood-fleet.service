@@ -1,0 +1,28 @@
+[Unit]
+Description=BloodFleet passkey gateway and read-only dashboard
+After=docker.service network-online.target
+
+[Service]
+User=blood-fleet
+StateDirectory=blood-fleet
+StateDirectoryMode=0700
+RuntimeDirectory=blood-fleet
+RuntimeDirectoryMode=0700
+LoadCredential=primary:/etc/blood-fleet/primary
+LoadCredential=worker-a:/etc/blood-fleet/worker-a
+LoadCredential=worker-b:/etc/blood-fleet/worker-b
+LoadCredential=worker-c:/etc/blood-fleet/worker-c
+ExecStart=/opt/blood-fleet/current/blood-fleet gateway --bind loopback --port 18780 --assets /opt/blood-fleet/current/assets
+Restart=on-failure
+RestartSec=6
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryMax=512M
+TasksMax=160
+
+[Install]
+WantedBy=multi-user.target

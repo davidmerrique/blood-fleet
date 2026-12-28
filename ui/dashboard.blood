@@ -1,4 +1,4 @@
-namespace dockd_ui
+namespace blood_fleet_ui
 
 // Request kind tags for correlating async `web.HostEvent.FetchOk` / `FetchErr` replies
 priv const REQ_OVERVIEW: u32 = 1u32
@@ -526,10 +526,10 @@ priv fn host_code_of(host: str) -> u8 {
     }
 }
 
-/// Renders the complete SSR HTML5 document embedding the resumable `dockd-ui.wasm` island.
+/// Renders the complete SSR HTML5 document embedding the resumable `blood-fleet-ui.wasm` island.
 /// Zero user-written JavaScript; `blood-dom.min.js` adopts the server-rendered DOM nodes in place.
 pub fn render_page_html(overview_json: str) -> str {
-    let head = web.Head.new("dockd · Stacks")
+    let head = web.Head.new("BloodFleet · Stacks")
     head.viewport = "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
     head.theme_color = "#111214"
     head.color_scheme = "dark"
@@ -537,11 +537,11 @@ pub fn render_page_html(overview_json: str) -> str {
 
     let page = web.View.new<u8>()
     let spec = web.IslandSpec {
-        name: "dockd",
-        src: "/assets/dockd-ui.wasm",
+        name: "blood-fleet",
+        src: "/assets/blood-fleet-ui.wasm",
         trigger: .Load,
         state: overview_json.clone(),
-        class_name: "dockd-island",
+        class_name: "blood-fleet-island",
         resume: true,
     }
     page.island_of(spec, State.from_init, draw)

@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 priv struct CliOpts {
     pub cmd: str,
@@ -24,7 +24,7 @@ priv fn parse_cli(args: Vec<str>) -> CliOpts {
     let assets_dir = "assets"
     let host_arg = "all"
     let stack_arg: Option<str> = .None
-    let db_path = "/var/lib/dockd/journal.db"
+    let db_path = "/var/lib/blood-fleet/journal.db"
     let manager_url = ""
     let bind_arg = "loopback"
     let port: u16 = if cmd == "gateway" { 18780 } else { 8780 }
@@ -118,40 +118,40 @@ priv fn resolve_hosts(host_arg: str) -> Option<Vec<HostTarget>> {
 
 priv fn usage() -> str {
     """
-dockd v0.10.0 — single-binary Docker stack manager (Blood + blood-web SSR/WASM)
+BloodFleet v0.10.0 — single-binary Docker stack manager (Blood + blood-web SSR/WASM)
 
 Usage:
-  dockd gateway  [--bind loopback] [--port 18780] [--assets PATH]
-  dockd enroll   (issue a private single-use passkey link as the gateway user)
-  dockd version | verify [live]
-  dockd sample   [--once] (outbound collector or a single read-only sample)
-  dockd self-update [--apply] (public channel only)
-  dockd arcane [plan|retire|restore] [--backup-id ID --apply]
-  dockd coordinate sync|nightly [--apply]
-  dockd status   [--repo PATH] [--host primary|worker-a|worker-b|worker-c|all]
-  dockd lint     [--repo PATH] [--host primary|worker-a|worker-b|worker-c|all]
-  dockd start|stop|restart SERVICE --stack NAME --host HOST [--apply]
-  dockd check    [--repo PATH] [--host primary|worker-a|worker-b|worker-c]
-  dockd sync     [--repo PATH] [--host primary|worker-a|worker-b|worker-c] [--apply]
-  dockd update   [--repo PATH] [--host HOST] [--stack NAME] [--db PATH] [--apply]
-  dockd rollback <stack> [--repo PATH] [--host HOST] [--db PATH] [--apply]
-  dockd history  [--host HOST] [--db PATH] [--limit N]
-  dockd observe  [--repo PATH] [--assets PATH] [--db PATH] [--port 8780] (read-only, loopback)
-  dockd report   --host worker-a|worker-b|worker-c (read /opt/stacks and emit one heartbeat)
-  dockd manager  [--repo PATH] [--assets PATH] [--db PATH] [--port 8780] [--bind loopback]
-  dockd agent    --manager URL --host worker-a|worker-b|worker-c [--repo PATH] [--db PATH] [--interval 10] [--once]
-  dockd help
+  blood-fleet gateway  [--bind loopback] [--port 18780] [--assets PATH]
+  blood-fleet enroll   (issue a private single-use passkey link as the gateway user)
+  blood-fleet version | verify [live]
+  blood-fleet sample   [--once] (outbound collector or a single read-only sample)
+  blood-fleet self-update [--apply] (public channel only)
+  blood-fleet arcane [plan|retire|restore] [--backup-id ID --apply]
+  blood-fleet coordinate sync|nightly [--apply]
+  blood-fleet status   [--repo PATH] [--host primary|worker-a|worker-b|worker-c|all]
+  blood-fleet lint     [--repo PATH] [--host primary|worker-a|worker-b|worker-c|all]
+  blood-fleet start|stop|restart SERVICE --stack NAME --host HOST [--apply]
+  blood-fleet check    [--repo PATH] [--host primary|worker-a|worker-b|worker-c]
+  blood-fleet sync     [--repo PATH] [--host primary|worker-a|worker-b|worker-c] [--apply]
+  blood-fleet update   [--repo PATH] [--host HOST] [--stack NAME] [--db PATH] [--apply]
+  blood-fleet rollback <stack> [--repo PATH] [--host HOST] [--db PATH] [--apply]
+  blood-fleet history  [--host HOST] [--db PATH] [--limit N]
+  blood-fleet observe  [--repo PATH] [--assets PATH] [--db PATH] [--port 8780] (read-only, loopback)
+  blood-fleet report   --host worker-a|worker-b|worker-c (read /opt/stacks and emit one heartbeat)
+  blood-fleet manager  [--repo PATH] [--assets PATH] [--db PATH] [--port 8780] [--bind loopback]
+  blood-fleet agent    --manager URL --host worker-a|worker-b|worker-c [--repo PATH] [--db PATH] [--interval 10] [--once]
+  blood-fleet help
 
 Defaults:
   --repo  /srv/compose
   --host  all (for status/lint) or primary (for check/sync/update/rollback/history)
-  --db    /var/lib/dockd/journal.db
+  --db    /var/lib/blood-fleet/journal.db
 
 Environment (optional):
-  DOCKD_AGENT_TOKEN    Shared Bearer token authenticating outbound CT agents
-  DOCKD_GHCR_TOKEN     GitHub PAT (read:packages) for authenticated ghcr.io & GitHub Releases
-  DOCKD_SIDENOTE_URL   Sidenote webhook URL (falls back to /etc/dockd/notifications.env)
-  DOCKD_KUMA_PUSH_URL  Uptime Kuma push URL (falls back to /etc/dockd/notifications.env)
+  BLOOD_FLEET_AGENT_TOKEN    Shared Bearer token authenticating outbound CT agents
+  BLOOD_FLEET_GHCR_TOKEN     GitHub PAT (read:packages) for authenticated ghcr.io & GitHub Releases
+  BLOOD_FLEET_SIDENOTE_URL   Sidenote webhook URL (falls back to /etc/blood-fleet/notifications.env)
+  BLOOD_FLEET_KUMA_PUSH_URL  Uptime Kuma push URL (falls back to /etc/blood-fleet/notifications.env)
 """
 }
 
@@ -357,17 +357,17 @@ priv fn run_manager(opts: CliOpts) -> u8
     needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, AgentStore, ReleaseNotes, Notify, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, http.RouteConflict }
 {
-    let token = std.sys.Env.var("DOCKD_AGENT_TOKEN") ?? ""
+    let token = std.sys.Env.var("BLOOD_FLEET_AGENT_TOKEN") ?? ""
     let observe = opts.cmd == "observe"
     if observe && (opts.bind_arg != "loopback" || token.is_empty() || opts.apply) {
-        std.sys.Stdio.eprintln("observe requires loopback, DOCKD_AGENT_TOKEN and no --apply")
+        std.sys.Stdio.eprintln("observe requires loopback, BLOOD_FLEET_AGENT_TOKEN and no --apply")
         return 2
     }
     let bind_addr = if opts.bind_arg == "any" { http.ANY_ADDR } else { http.LOOPBACK }
     let label = if opts.bind_arg == "any" { "0.0.0.0" } else { "127.0.0.1" }
-    std.sys.Stdio.eprintln("dockd manager v0.10.0 listening on http://$label:${opts.port} (repo=${opts.repo}, assets=${opts.assets_dir})")
+    std.sys.Stdio.eprintln("blood-fleet manager v0.10.0 listening on http://$label:${opts.port} (repo=${opts.repo}, assets=${opts.assets_dir})")
     let mcfg = ManagerConfig { repo_root: opts.repo.clone(), assets_dir: opts.assets_dir.clone(), agent_token: token, observe }
-    provide { DockdManagerApp(mcfg) } {
+    provide { BloodFleetManagerApp(mcfg) } {
         http.serve_with(
             opts.port,
             http.ServeOptions { addr: bind_addr },
@@ -391,9 +391,9 @@ pub fn main() -> u8 {
     } {
         let args = std.os.args()
         let opts = parse_cli(args)
-        let mode = std.sys.Env.var("DOCKD_MODE") ?? "observe"
+        let mode = std.sys.Env.var("BLOOD_FLEET_MODE") ?? "observe"
         if ((opts.apply && opts.cmd != "self-update") || opts.cmd == "manager" || opts.cmd == "agent") && !permits(mode, opts.cmd) {
-            std.sys.Stdio.eprintln("dockd: operation denied by DOCKD_MODE")
+            std.sys.Stdio.eprintln("blood-fleet: operation denied by BLOOD_FLEET_MODE")
             return 2
         }
         if opts.cmd == "manager" && opts.bind_arg != "loopback" { return 2 }
@@ -459,7 +459,7 @@ pub fn main() -> u8 {
                             opts.stack_arg ?? ""
                         }
                         if stack.is_empty() {
-                            std.sys.Stdio.eprintln("usage: dockd rollback <stack> [--repo PATH] [--host HOST] [--db PATH] [--apply]")
+                            std.sys.Stdio.eprintln("usage: blood-fleet rollback <stack> [--repo PATH] [--host HOST] [--db PATH] [--apply]")
                             return 2
                         }
                         let target_name = if opts.host_arg == "all" { "primary" } else { opts.host_arg }
@@ -489,7 +489,7 @@ pub fn main() -> u8 {
                     "sample" => collector(opts)?,
                     "gateway" => gateway(opts)?,
                     "page" => {
-                        std.sys.Stdio.write_out(dockd_ui.render_page_html(std.json.encode(dockd_ui.OverviewResponse {
+                        std.sys.Stdio.write_out(blood_fleet_ui.render_page_html(std.json.encode(blood_fleet_ui.OverviewResponse {
                             observe: true, live: true, stacks: [], lint: [], heartbeats: [], recent_runs: [], recent_commands: [],
                         })))?
                         0
@@ -524,14 +524,14 @@ pub fn main() -> u8 {
                     }
                     "agent" => {
                         if opts.manager_url.is_empty() {
-                            std.sys.Stdio.eprintln("usage: dockd agent --manager URL --host worker-a|worker-b|worker-c [--once]")
+                            std.sys.Stdio.eprintln("usage: blood-fleet agent --manager URL --host worker-a|worker-b|worker-c [--once]")
                             return 2
                         }
                         let .Some(host) = HostTarget.from_name(opts.host_arg) else {
                             std.sys.Stdio.eprintln("agent requires --host worker-a|worker-b|worker-c (got: ${opts.host_arg})")
                             return 2
                         }
-                        let token = std.sys.Env.var("DOCKD_AGENT_TOKEN") ?? ""
+                        let token = std.sys.Env.var("BLOOD_FLEET_AGENT_TOKEN") ?? ""
                         run_agent_loop(AgentConfig {
                             manager_url: opts.manager_url.clone(),
                             host,
@@ -548,19 +548,19 @@ pub fn main() -> u8 {
                 }
             } catch {
                 OpsError { op, detail } => {
-                    std.sys.Stdio.eprintln("dockd error ($op): $detail")
+                    std.sys.Stdio.eprintln("blood-fleet error ($op): $detail")
                     1
                 }
                 ComposeError { stack, message } => {
-                    std.sys.Stdio.eprintln("dockd compose error ($stack): $message")
+                    std.sys.Stdio.eprintln("blood-fleet compose error ($stack): $message")
                     1
                 }
                 std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("dockd io error")
+                    std.sys.Stdio.eprintln("blood-fleet io error")
                     1
                 }
                 e => {
-                    std.sys.Stdio.eprintln("dockd route conflict: $e")
+                    std.sys.Stdio.eprintln("blood-fleet route conflict: $e")
                     1
                 }
             }

@@ -1,4 +1,4 @@
-namespace dockd_ui
+namespace blood_fleet_ui
 
 // Freestanding `wasm32-unknown-unknown` island exports for `blood-dom.min.js`.
 

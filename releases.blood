@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 /// Maps a container image reference to its upstream GitHub `owner/repo` slug when known.
 pub fn github_repo_from_image(image: str) -> Option<str> {
@@ -45,7 +45,7 @@ pub fn github_repo_from_image(image: str) -> Option<str> {
 
 /// Capability for fetching upstream release notes (cached/live).
 pub service ReleaseNotes {
-    fn latest_release(image: str) -> Option<dockd_ui.ReleaseInfo>;
+    fn latest_release(image: str) -> Option<blood_fleet_ui.ReleaseInfo>;
 }
 
 priv fn json_str_field(body: str, key: str) -> Option<str> {
@@ -60,7 +60,7 @@ priv fn json_str_field(body: str, key: str) -> Option<str> {
 
 /// Live GitHub Releases layer backed by audited system `curl`.
 pub layer GithubReleaseNotes: ReleaseNotes needs { std.sys.Process, std.sys.Env } {
-    fn latest_release(image: str) -> Option<dockd_ui.ReleaseInfo> {
+    fn latest_release(image: str) -> Option<blood_fleet_ui.ReleaseInfo> {
         let .Some(gh_repo) = github_repo_from_image(image) else {
             return .None
         }
@@ -72,9 +72,9 @@ pub layer GithubReleaseNotes: ReleaseNotes needs { std.sys.Process, std.sys.Env 
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
-            "User-Agent: dockd/0.3.0",
+            "User-Agent: BloodFleet",
         ]
-        if std.sys.Env.var("DOCKD_GHCR_TOKEN") is .Some(tok) {
+        if std.sys.Env.var("BLOOD_FLEET_GHCR_TOKEN") is .Some(tok) {
             if !tok.is_empty() {
                 args.push("-H")
                 args.push("Authorization: Bearer $tok")
@@ -115,7 +115,7 @@ pub layer GithubReleaseNotes: ReleaseNotes needs { std.sys.Process, std.sys.Env 
             raw_body
         }
 
-        .Some(dockd_ui.ReleaseInfo {
+        .Some(blood_fleet_ui.ReleaseInfo {
             image: image.clone(),
             repo: gh_repo,
             tag,

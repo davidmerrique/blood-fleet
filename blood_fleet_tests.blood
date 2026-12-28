@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 // ---------------------------------------------------------------------------
 // Unit tests: image classification, compose parsing, and house-style linting
@@ -18,7 +18,7 @@ test "image policy classification" {
 test "unescaped compose var detection allows double-dollar healthchecks" {
     assert !has_unescaped_compose_var(r#"pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}""#)
     assert has_unescaped_compose_var(r#"image: ghcr.io/example/search:${APP_VERSION}"#)
-    assert !has_unescaped_compose_var("env_file:\n  - /etc/dockd/secrets/docs.env\n")
+    assert !has_unescaped_compose_var("env_file:\n  - /etc/blood-fleet/secrets/docs.env\n")
 }
 
 test "clean primary stack passes lint with zero findings" {
@@ -30,7 +30,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     env_file:
-      - /etc/dockd/secrets/docs.env
+      - /etc/blood-fleet/secrets/docs.env
     volumes:
       - /mnt/shared/assets:/assets:ro
       - /srv/data/docs/app:/data
@@ -39,7 +39,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     env_file:
-      - /etc/dockd/secrets/docs.env
+      - /etc/blood-fleet/secrets/docs.env
     volumes:
       - /srv/data/docs/postgres:/var/lib/postgresql/data
     security_opt:
@@ -166,8 +166,8 @@ test "bearer challenge and retry-after parsing" {
 }
 
 test "rollback override renders pinned digests" {
-    let snaps: Vec<dockd_ui.ServiceDigest> = [
-        dockd_ui.ServiceDigest {
+    let snaps: Vec<blood_fleet_ui.ServiceDigest> = [
+        blood_fleet_ui.ServiceDigest {
             service: "grafana",
             image_ref: "ghcr.io/linuxserver/grafana:latest",
             repo_digest: "ghcr.io/linuxserver/grafana@sha256:aaa111",
@@ -181,18 +181,18 @@ test "rollback override renders pinned digests" {
 
 test "bsqlite journal round-trips snapshots and update runs" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("dockd-journal-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-journal-")?
         defer std.r#test.TempDir.close(move tmp)?
         let db_path = tmp.join("journal.db")?
         provide { std.sys.Clock.Fixed, BsqliteJournal(db_path) } {
-            let entries: Vec<dockd_ui.ServiceDigest> = [
-                dockd_ui.ServiceDigest {
+            let entries: Vec<blood_fleet_ui.ServiceDigest> = [
+                blood_fleet_ui.ServiceDigest {
                     service: "grafana",
                     image_ref: "ghcr.io/linuxserver/grafana:latest",
                     repo_digest: "ghcr.io/linuxserver/grafana@sha256:abc123",
                     image_id: "sha256:id1",
                 },
-                dockd_ui.ServiceDigest {
+                blood_fleet_ui.ServiceDigest {
                     service: "prometheus",
                     image_ref: "ghcr.io/linuxserver/prometheus:latest",
                     repo_digest: "ghcr.io/linuxserver/prometheus@sha256:def456",
@@ -271,9 +271,9 @@ priv layer ForbidExec: ComposeExec {
     }
     fn compose_config_images(_d: str) -> Vec<str> fails { OpsError } { [] }
     fn compose_ps_images(_d: str) -> Vec<str> fails { OpsError } { [] }
-    fn compose_running_digests(_d: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+    fn compose_running_digests(_d: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError } {
         [
-            dockd_ui.ServiceDigest {
+            blood_fleet_ui.ServiceDigest {
                 service: "grafana",
                 image_ref: "ghcr.io/linuxserver/grafana:latest",
                 repo_digest: "ghcr.io/linuxserver/grafana@sha256:current111",
@@ -284,11 +284,11 @@ priv layer ForbidExec: ComposeExec {
     fn compose_pull_service(_d: str, _s: str) -> PullResult {
         .Failed { detail: "compose_pull_service must not be called when already current" }
     }
-    fn compose_rollback(_d: str, _f: str, _snaps: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } {
+    fn compose_rollback(_d: str, _f: str, _snaps: Vec<blood_fleet_ui.ServiceDigest>) -> str fails { OpsError } {
         fail OpsError { op: "forbid", detail: "compose_rollback must not be called" }
     }
     fn compose_logs(_d: str, _tail: u64) -> str fails { OpsError } { "mock logs line 1" }
-    fn compose_ps_summary(_d: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } { [] }
+    fn compose_ps_summary(_d: str) -> Vec<blood_fleet_ui.ContainerSummary> fails { OpsError } { [] }
 }
 
 priv layer FakeComposeExec: ComposeExec {
@@ -296,9 +296,9 @@ priv layer FakeComposeExec: ComposeExec {
     fn compose_up(_d: str, _nb: bool) -> str fails { OpsError } { "ok" }
     fn compose_config_images(_d: str) -> Vec<str> fails { OpsError } { ["img:1"] }
     fn compose_ps_images(_d: str) -> Vec<str> fails { OpsError } { ["img:1"] }
-    fn compose_running_digests(_d: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+    fn compose_running_digests(_d: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError } {
         [
-            dockd_ui.ServiceDigest {
+            blood_fleet_ui.ServiceDigest {
                 service: "grafana",
                 image_ref: "ghcr.io/linuxserver/grafana:latest",
                 repo_digest: "ghcr.io/linuxserver/grafana@sha256:old111",
@@ -307,11 +307,11 @@ priv layer FakeComposeExec: ComposeExec {
         ]
     }
     fn compose_pull_service(_d: str, _s: str) -> PullResult { .Pulled }
-    fn compose_rollback(_d: str, _f: str, _snaps: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } { "rolled back" }
+    fn compose_rollback(_d: str, _f: str, _snaps: Vec<blood_fleet_ui.ServiceDigest>) -> str fails { OpsError } { "rolled back" }
     fn compose_logs(_d: str, _tail: u64) -> str fails { OpsError } { "2026-12-27T00:00:00Z service healthy\n" }
-    fn compose_ps_summary(_d: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } {
+    fn compose_ps_summary(_d: str) -> Vec<blood_fleet_ui.ContainerSummary> fails { OpsError } {
         [
-            dockd_ui.ContainerSummary {
+            blood_fleet_ui.ContainerSummary {
                 service: "grafana",
                 name: "grafana",
                 state: "running",
@@ -329,9 +329,9 @@ priv layer FailingUpComposeExec: ComposeExec {
     }
     fn compose_config_images(_d: str) -> Vec<str> fails { OpsError } { [] }
     fn compose_ps_images(_d: str) -> Vec<str> fails { OpsError } { [] }
-    fn compose_running_digests(_d: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+    fn compose_running_digests(_d: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError } {
         [
-            dockd_ui.ServiceDigest {
+            blood_fleet_ui.ServiceDigest {
                 service: "grafana",
                 image_ref: "ghcr.io/linuxserver/grafana:latest",
                 repo_digest: "ghcr.io/linuxserver/grafana@sha256:old111",
@@ -340,9 +340,9 @@ priv layer FailingUpComposeExec: ComposeExec {
         ]
     }
     fn compose_pull_service(_d: str, _s: str) -> PullResult { .Pulled }
-    fn compose_rollback(_d: str, _f: str, _snaps: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } { "rolled back ok" }
+    fn compose_rollback(_d: str, _f: str, _snaps: Vec<blood_fleet_ui.ServiceDigest>) -> str fails { OpsError } { "rolled back ok" }
     fn compose_logs(_d: str, _tail: u64) -> str fails { OpsError } { "" }
-    fn compose_ps_summary(_d: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } { [] }
+    fn compose_ps_summary(_d: str) -> Vec<blood_fleet_ui.ContainerSummary> fails { OpsError } { [] }
 }
 
 priv layer RegistryMatchesCurrent: RegistryCheck {
@@ -369,10 +369,10 @@ priv layer NullNotify: Notify {
 }
 
 priv layer NullJournal: Journal {
-    fn record_snapshot(_h: HostTarget, _s: str, _e: Vec<dockd_ui.ServiceDigest>) fails { OpsError } {}
-    fn latest_snapshot(_h: HostTarget, _s: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+    fn record_snapshot(_h: HostTarget, _s: str, _e: Vec<blood_fleet_ui.ServiceDigest>) fails { OpsError } {}
+    fn latest_snapshot(_h: HostTarget, _s: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError } {
         [
-            dockd_ui.ServiceDigest {
+            blood_fleet_ui.ServiceDigest {
                 service: "grafana",
                 image_ref: "ghcr.io/linuxserver/grafana:latest",
                 repo_digest: "ghcr.io/linuxserver/grafana@sha256:old111",
@@ -381,7 +381,7 @@ priv layer NullJournal: Journal {
         ]
     }
     fn record_run(_h: HostTarget, _s: str, _o: str, _d: str) fails { OpsError } {}
-    fn recent_runs(_h: HostTarget, _l: u64) -> Vec<dockd_ui.RunRecord> fails { OpsError } { [] }
+    fn recent_runs(_h: HostTarget, _l: u64) -> Vec<blood_fleet_ui.RunRecord> fails { OpsError } { [] }
 }
 
 test "sync fails closed when /mnt/shared is unmounted" {
@@ -535,7 +535,7 @@ test "github repo mapping resolves deployment images cleanly" {
 
 test "bsqlite agent store persists heartbeats and command lifecycle" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("dockd-agent-store-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-agent-store-")?
         defer std.r#test.TempDir.close(move tmp)?
         let db_path = tmp.join("journal.db")?
         provide { std.sys.Clock.Fixed, BsqliteAgentStore(db_path) } {
@@ -562,8 +562,8 @@ test "bsqlite agent store persists heartbeats and command lifecycle" {
 
 priv layer MockAgentTransportWithLogsCmd: AgentTransport {
     fn send_heartbeat(_u: str, _t: str, _p: AgentHeartbeatPayload) fails { OpsError } {}
-    fn poll_command(_u: str, _t: str, host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
-        .Some(dockd_ui.AgentCommand {
+    fn poll_command(_u: str, _t: str, host: HostTarget) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError } {
+        .Some(blood_fleet_ui.AgentCommand {
             id: 42,
             created_at_ns: 0,
             host: host.name(),
@@ -589,7 +589,7 @@ test "outbound agent tick sends heartbeat, runs queued command, and posts result
         std.sys.Clock.Fixed,
     } {
         let cfg = AgentConfig {
-            manager_url: "https://dockd.example.org",
+            manager_url: "https://blood-fleet.example.org",
             host: .WorkerC,
             repo_root: "/srv/compose",
             token: "secret",
@@ -604,8 +604,8 @@ test "outbound agent tick sends heartbeat, runs queued command, and posts result
 }
 
 priv layer MockReleaseNotes: ReleaseNotes {
-    fn latest_release(image: str) -> Option<dockd_ui.ReleaseInfo> {
-        .Some(dockd_ui.ReleaseInfo {
+    fn latest_release(image: str) -> Option<blood_fleet_ui.ReleaseInfo> {
+        .Some(blood_fleet_ui.ReleaseInfo {
             image: image.clone(),
             repo: "example/docs",
             tag: "v1.2.3",
@@ -619,19 +619,19 @@ priv layer MockReleaseNotes: ReleaseNotes {
 
 priv layer NullAgentStore: AgentStore {
     fn upsert_heartbeat(_h: HostTarget, _j: str) fails { OpsError } {}
-    fn list_heartbeats() -> Vec<dockd_ui.AgentHeartbeat> fails { OpsError } { [] }
+    fn list_heartbeats() -> Vec<blood_fleet_ui.AgentHeartbeat> fails { OpsError } { [] }
     fn enqueue_command(_h: HostTarget, _a: str, _s: str, _ap: bool) -> i64 fails { OpsError } { 7 }
-    fn claim_next_command(_h: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } { .None }
+    fn claim_next_command(_h: HostTarget) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError } { .None }
     fn complete_command(_id: i64, _ok: bool, _out: str) fails { OpsError } {}
-    fn get_command(_id: i64) -> Option<dockd_ui.AgentCommand> fails { OpsError } { .None }
-    fn recent_commands(_l: u64) -> Vec<dockd_ui.AgentCommand> fails { OpsError } { [] }
+    fn get_command(_id: i64) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError } { .None }
+    fn recent_commands(_l: u64) -> Vec<blood_fleet_ui.AgentCommand> fails { OpsError } { [] }
 }
 
 test "manager app routes compile cleanly without conflicts and SSR omits YAML editor" {
-    let html = dockd_ui.render_page_html("")
-    assert html.contains("dockd")
+    let html = blood_fleet_ui.render_page_html("")
+    assert html.contains("BloodFleet")
     assert html.contains("No stacks found in this checkout.")
-    assert html.contains("/assets/dockd-ui.wasm")
+    assert html.contains("/assets/blood-fleet-ui.wasm")
     assert !html.contains("<textarea")
 
     let cfg = ManagerConfig { repo_root: "/srv/compose", assets_dir: "assets", agent_token: "tok123" }
@@ -647,7 +647,7 @@ test "manager app routes compile cleanly without conflicts and SSR omits YAML ed
         std.sys.Clock.Fixed,
         std.sys.MemFs,
     } {
-        provide { DockdManagerApp(cfg) } {
+        provide { BloodFleetManagerApp(cfg) } {
             let b = http.RouterBuilder.new()
             http.App.routes(mut b)?
             let router = b.compile()?
@@ -674,12 +674,12 @@ test "container samples belong to a host and stack even when stack names repeat"
         host: "worker-a", mount_ok: true,
         stacks: [StackHeartbeatItem {
             stack: "agents", compose_file: "compose.yaml",
-            containers: [dockd_ui.ContainerSummary {
+            containers: [blood_fleet_ui.ContainerSummary {
                 service: "agent", name: "arcane-agent", state: "running", status: "Up", image: "agent:latest",
             }],
         }],
     }
-    let samples: Vec<dockd_ui.AgentHeartbeat> = [dockd_ui.AgentHeartbeat { host: "worker-a", seen_at_ns: 42, status_json: std.json.encode(payload) }]
+    let samples: Vec<blood_fleet_ui.AgentHeartbeat> = [blood_fleet_ui.AgentHeartbeat { host: "worker-a", seen_at_ns: 42, status_json: std.json.encode(payload) }]
     assert reported_containers(samples, "worker-a", "agents").len() == 1
     assert reported_containers(samples, "worker-c", "agents").is_empty()
     assert reported_containers(samples, "worker-a", "worker-a").is_empty()

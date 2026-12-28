@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 @derive(Eq, Show)
 pub struct OpsError {
@@ -42,11 +42,11 @@ pub service ComposeExec {
     fn compose_up(stack_dir: str, no_build: bool) -> str fails { OpsError };
     fn compose_config_images(stack_dir: str) -> Vec<str> fails { OpsError };
     fn compose_ps_images(stack_dir: str) -> Vec<str> fails { OpsError };
-    fn compose_running_digests(stack_dir: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError };
+    fn compose_running_digests(stack_dir: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError };
     fn compose_pull_service(stack_dir: str, service: str) -> PullResult;
-    fn compose_rollback(stack_dir: str, compose_file: str, snapshots: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError };
+    fn compose_rollback(stack_dir: str, compose_file: str, snapshots: Vec<blood_fleet_ui.ServiceDigest>) -> str fails { OpsError };
     fn compose_logs(stack_dir: str, tail: u64) -> str fails { OpsError };
-    fn compose_ps_summary(stack_dir: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError };
+    fn compose_ps_summary(stack_dir: str) -> Vec<blood_fleet_ui.ContainerSummary> fails { OpsError };
 }
 
 /// Quiet notification & heartbeat capability (Sidenote alert + Uptime Kuma push).
@@ -246,7 +246,7 @@ pub layer LiveHostGuard: HostGuard needs { std.sys.Fs, std.sys.Process } {
 
 /// Builds a temporary Compose override YAML pinning each service to its recorded
 /// rollback image digest (`repo@sha256:...` if present, else `image_id`).
-pub fn render_rollback_override(snapshots: Vec<dockd_ui.ServiceDigest>) -> str {
+pub fn render_rollback_override(snapshots: Vec<blood_fleet_ui.ServiceDigest>) -> str {
     let out = "services:\n"
     for snap in snapshots {
         let target = if !snap.repo_digest.is_empty() {
@@ -285,9 +285,9 @@ pub layer LiveComposeExec: ComposeExec needs { std.sys.Fs, std.sys.Process, std.
         unique_sorted_lines(out)
     }
 
-    fn compose_running_digests(stack_dir: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+    fn compose_running_digests(stack_dir: str) -> Vec<blood_fleet_ui.ServiceDigest> fails { OpsError } {
         let raw_ps = run_cmd(stack_dir, "docker", ["compose", "ps", "--format", "{{.Service}}\t{{.ID}}\t{{.Image}}"])?
-        let out: Vec<dockd_ui.ServiceDigest> = []
+        let out: Vec<blood_fleet_ui.ServiceDigest> = []
         for line in raw_ps.lines() {
             let t = line.trim()
             if t.is_empty() { continue }
@@ -303,7 +303,7 @@ pub layer LiveComposeExec: ComposeExec needs { std.sys.Fs, std.sys.Process, std.
                 ["image", "inspect", "--format", "{{range .RepoDigests}}{{.}}\n{{end}}", img_id.clone()],
             ) ?? ""
             let repo_digest = first_non_empty_line(repo_digests_raw)
-            out.push(dockd_ui.ServiceDigest {
+            out.push(blood_fleet_ui.ServiceDigest {
                 service: svc,
                 image_ref: img_ref,
                 repo_digest,
@@ -340,11 +340,11 @@ pub layer LiveComposeExec: ComposeExec needs { std.sys.Fs, std.sys.Process, std.
         }
     }
 
-    fn compose_rollback(stack_dir: str, compose_file: str, snapshots: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } {
+    fn compose_rollback(stack_dir: str, compose_file: str, snapshots: Vec<blood_fleet_ui.ServiceDigest>) -> str fails { OpsError } {
         let pid = std.sys.Process.pid()
         let scratch = run_cmd("", "mktemp", ["-d"])?.trim()
         defer remove_quiet(scratch)
-        let override_path = "$scratch/dockd-rollback-$pid.yaml"
+        let override_path = "$scratch/blood-fleet-rollback-$pid.yaml"
         let yaml_body = render_rollback_override(snapshots)
         try { std.sys.write_text(override_path, yaml_body)? } catch {
             e => fail OpsError { op: "compose_rollback", detail: "failed writing override $override_path: $e" }
@@ -370,19 +370,19 @@ pub layer LiveComposeExec: ComposeExec needs { std.sys.Fs, std.sys.Process, std.
         run_cmd(stack_dir, "docker", ["compose", "logs", "--no-color", "--timestamps", "--tail", "$n"])?
     }
 
-    fn compose_ps_summary(stack_dir: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } {
+    fn compose_ps_summary(stack_dir: str) -> Vec<blood_fleet_ui.ContainerSummary> fails { OpsError } {
         let raw = run_cmd(
             stack_dir,
             "docker",
             ["compose", "ps", "--all", "--format", "{{.Service}}\t{{.Name}}\t{{.State}}\t{{.Status}}\t{{.Image}}"],
         )?
-        let out: Vec<dockd_ui.ContainerSummary> = []
+        let out: Vec<blood_fleet_ui.ContainerSummary> = []
         for line in raw.lines() {
             let t = line.trim()
             if t.is_empty() { continue }
             let parts = t.split("\t")
             if parts.len() < 5 { fail OpsError { op: "inspect", detail: "invalid compose ps output" } }
-            out.push(dockd_ui.ContainerSummary {
+            out.push(blood_fleet_ui.ContainerSummary {
                 service: parts[0].trim(),
                 name: parts[1].trim(),
                 state: parts[2].trim(),
@@ -396,7 +396,7 @@ pub layer LiveComposeExec: ComposeExec needs { std.sys.Fs, std.sys.Process, std.
 
 priv fn remove_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     try { std.sys.Fs.remove(path)? } catch {
-        e => std.sys.Stdio.eprintln("dockd: could not remove temp file $path: $e"),
+        e => std.sys.Stdio.eprintln("blood-fleet: could not remove temp file $path: $e"),
     }
 }
 
@@ -456,9 +456,9 @@ priv fn read_env_value_from_file(path: str, key: str) -> Option<str> needs { std
 pub layer LiveNotify: Notify needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     fn alert(title: str, body: str) {
         std.sys.Stdio.eprintln("[alert] $title\n$body")
-        let url_opt: Option<str> = match std.sys.Env.var("DOCKD_SIDENOTE_URL") {
+        let url_opt: Option<str> = match std.sys.Env.var("BLOOD_FLEET_SIDENOTE_URL") {
             .Some(u) if !u.is_empty() => .Some(u),
-            _ => read_env_value_from_file("/etc/dockd/notifications.env", "SIDENOTE_WEBHOOK_URL"),
+            _ => read_env_value_from_file("/etc/blood-fleet/notifications.env", "SIDENOTE_WEBHOOK_URL"),
         }
         let .Some(url) = url_opt else { return }
         let full = "$title\n$body"
@@ -479,19 +479,19 @@ pub layer LiveNotify: Notify needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
         }
         let res = try { std.sys.Process.run_status(cmd)? } catch {
             e => {
-                std.sys.Stdio.eprintln("dockd: Sidenote push spawn failed: $e")
+                std.sys.Stdio.eprintln("blood-fleet: Sidenote push spawn failed: $e")
                 return
             }
         }
         if !(res.status is .Code { code: 0 }) {
-            std.sys.Stdio.eprintln("dockd: Sidenote push failed: ${res.stderr.trim()}")
+            std.sys.Stdio.eprintln("blood-fleet: Sidenote push failed: ${res.stderr.trim()}")
         }
     }
 
     fn kuma_push(status: str, msg: str) {
-        let url_opt: Option<str> = match std.sys.Env.var("DOCKD_KUMA_PUSH_URL") {
+        let url_opt: Option<str> = match std.sys.Env.var("BLOOD_FLEET_KUMA_PUSH_URL") {
             .Some(u) if !u.is_empty() => .Some(u),
-            _ => read_env_value_from_file("/etc/dockd/notifications.env", "KUMA_PUSH_URL"),
+            _ => read_env_value_from_file("/etc/blood-fleet/notifications.env", "KUMA_PUSH_URL"),
         }
         let .Some(url) = url_opt else { return }
         let clipped = if msg.len() > 150 {
@@ -520,12 +520,12 @@ pub layer LiveNotify: Notify needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
         }
         let res = try { std.sys.Process.run_status(cmd)? } catch {
             e => {
-                std.sys.Stdio.eprintln("dockd: Kuma push spawn failed: $e")
+                std.sys.Stdio.eprintln("blood-fleet: Kuma push spawn failed: $e")
                 return
             }
         }
         if !(res.status is .Code { code: 0 }) {
-            std.sys.Stdio.eprintln("dockd: Kuma push failed: ${res.stderr.trim()}")
+            std.sys.Stdio.eprintln("blood-fleet: Kuma push failed: ${res.stderr.trim()}")
         }
     }
 }

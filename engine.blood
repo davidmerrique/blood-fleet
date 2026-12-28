@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 /// Loaded stack paired with its raw YAML (used by linting without re-reading disk).
 pub struct LoadedStack {
@@ -146,14 +146,14 @@ pub fn reconcile_sync(repo_root: str, host: HostTarget, apply: bool) -> SyncOutc
         .BlockedMount => {
             let mount_path = host.required_mount() ?? ""
             Notify.alert(
-                "dockd sync blocked on ${host.name()}",
+                "BloodFleet sync blocked on ${host.name()}",
                 "Required mount $mount_path is not mounted; refusing to apply changes.",
             )
             return .BlockedMount { mount_path }
         }
         .BlockedDirty => {
             Notify.alert(
-                "dockd sync blocked on ${host.name()}",
+                "BloodFleet sync blocked on ${host.name()}",
                 "Uncommitted edits in $repo_root:\n$status",
             )
             return .BlockedDirty { status, commits }
@@ -231,7 +231,7 @@ pub fn extract_sha256(digest_or_repo: str) -> str {
     }
 }
 
-priv fn find_running_digest(running: Vec<dockd_ui.ServiceDigest>, service: str) -> Option<dockd_ui.ServiceDigest> {
+priv fn find_running_digest(running: Vec<blood_fleet_ui.ServiceDigest>, service: str) -> Option<blood_fleet_ui.ServiceDigest> {
     for r in running {
         if r.service == service {
             return .Some(r.clone())
@@ -281,7 +281,7 @@ pub fn reconcile_update(
     if apply && !mount_ok {
         let mount_path = host.required_mount() ?? ""
         Notify.alert(
-            "dockd update blocked on ${host.name()}",
+            "BloodFleet update blocked on ${host.name()}",
             "Required mount $mount_path is not mounted; refusing to update containers.",
         )
         Notify.kuma_push("down", "blocked: missing mount $mount_path")
@@ -474,7 +474,7 @@ pub fn reconcile_update(
                     "up failed (${up_err.detail}); no prior running snapshot to roll back"
                 }
                 Journal.record_run(host, stack_name, if restored { "rolled_back" } else { "failed" }, msg)?
-                Notify.alert("dockd update FAILED on ${host.name()}/$stack_name", msg)
+                Notify.alert("BloodFleet update FAILED on ${host.name()}/$stack_name", msg)
                 results.push(StackUpdateResult {
                     stack: stack_name.clone(),
                     status: if restored { StackUpdateStatus.RolledBack } else { StackUpdateStatus.Failed },
@@ -488,7 +488,7 @@ pub fn reconcile_update(
     if apply {
         if !failed_names.is_empty() {
             let flist = std.text.join(failed_names, " ")
-            Notify.alert("dockd update failed on ${host.name()}", "Failed stacks: $flist")
+            Notify.alert("BloodFleet update failed on ${host.name()}", "Failed stacks: $flist")
             Notify.kuma_push("down", "FAILED: $flist")
         } else if !updated_names.is_empty() {
             let ulist = std.text.join(updated_names, " ")
@@ -505,8 +505,8 @@ pub fn reconcile_update(
 pub enum RollbackOutcome {
     NoSnapshot,
     BlockedMount { mount_path: str },
-    DryRun { targets: Vec<dockd_ui.ServiceDigest> },
-    Applied { targets: Vec<dockd_ui.ServiceDigest> },
+    DryRun { targets: Vec<blood_fleet_ui.ServiceDigest> },
+    Applied { targets: Vec<blood_fleet_ui.ServiceDigest> },
 }
 
 /// Restores a stack to its most recently journaled pre-update image digests.
@@ -530,7 +530,7 @@ pub fn rollback_stack(
     if host.required_mount() is .Some(mount_path) {
         if !HostGuard.is_mounted(mount_path) {
             Notify.alert(
-                "dockd rollback blocked on ${host.name()}/$stack_name",
+                "BloodFleet rollback blocked on ${host.name()}/$stack_name",
                 "Required mount $mount_path is not mounted.",
             )
             return .BlockedMount { mount_path }

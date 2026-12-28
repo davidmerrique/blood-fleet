@@ -24,6 +24,6 @@ DRIVER
 chmod 700 "$stage/clang"
 blood pkg fetch
 mkdir -p assets
-blood build dockd_ui.root --frozen -o assets/dockd-ui.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
-BLOOD_CC="$stage/clang" blood build dockd.main --frozen --target x86_64-unknown-linux-gnu -o "$stage/dockd"
-sh deploy/package.sh "$stage/dockd"
+blood build blood_fleet_ui.root --frozen -o assets/blood-fleet-ui.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+BLOOD_CC="$stage/clang" blood build blood_fleet.main --frozen --target x86_64-unknown-linux-gnu -o "$stage/blood-fleet"
+sh deploy/package.sh "$stage/blood-fleet"

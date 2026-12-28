@@ -1,4 +1,4 @@
-namespace dockd_ui
+namespace blood_fleet_ui
 
 priv fn timestamp(ns: i64) -> str {
     let iso = std.time.format_rfc3339(std.time.Timestamp { ns })

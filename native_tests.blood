@@ -1,8 +1,8 @@
-namespace dockd
+namespace blood_fleet
 
-priv const RP: str = "dockd.example.org"
-priv const BASE: str = "https://dockd.example.org"
-priv const RP_DIGEST: str = "ab934811d34571a32d84591d30533613c56765e1e827bfa480f41c5bb931ef1d"
+priv const RP: str = "blood-fleet.example.org"
+priv const BASE: str = "https://blood-fleet.example.org"
+priv const RP_DIGEST: str = "3f19fd6fd38b886ce4a20206d32aca8b2df0c3e828c497baa0b67947f7a01300"
 
 test "hostnames and upstream repositories are operator settings with strict boundaries" {
     assert valid_domain(RP)
@@ -13,7 +13,7 @@ test "hostnames and upstream repositories are operator settings with strict boun
         let parsed: Result<str, OpsError> = try update_repo(bad)
         assert parsed is .Err(_)
     }
-    assert update_repo("example/dockd")? == "example/dockd"
+    assert update_repo("example/blood-fleet")? == "example/blood-fleet"
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("rp-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -38,7 +38,7 @@ test "credential requires the expected RP, challenge, origin and user verificati
     assert no_uv is .Err(_)
     let wrong_rp: Result<u64, OpsError> = try check_flags(unhex("00${RP_DIGEST}0500000001")?, RP_DIGEST)
     assert wrong_rp is .Err(_)
-    let client = std.bytes.of_str(r#"{"type":"webauthn.get","challenge":"challenge","origin":"https://dockd.example.org","crossOrigin":false}"#)
+    let client = std.bytes.of_str(r#"{"type":"webauthn.get","challenge":"challenge","origin":"https://blood-fleet.example.org","crossOrigin":false}"#)
     check_client(client, "webauthn.get", "challenge", BASE)?
     let wrong = try { check_client(client, "webauthn.get", "other", BASE)?; true } catch { OpsError { .. } => false }
     assert !wrong
@@ -77,8 +77,8 @@ test "update channel accepts only exact stable versions and a public repository"
         let result: Result<Vec<u64>, OpsError> = try version_parts(bad)
         assert result is .Err(_)
     }
-    assert !is_public(r#"{"private":true,"full_name":"example/dockd"}"#, "example/dockd")
-    assert is_public(r#"{"private":false,"full_name":"example/dockd"}"#, "example/dockd")
+    assert !is_public(r#"{"private":true,"full_name":"example/blood-fleet"}"#, "example/blood-fleet")
+    assert is_public(r#"{"private":false,"full_name":"example/blood-fleet"}"#, "example/blood-fleet")
     assert stable_tag(r#"{"draft":false,"prerelease":false,"tag_name":"v1.0.0"}"#)? == "v1.0.0"
     let prerelease: Result<str, OpsError> = try stable_tag(r#"{"draft":false,"prerelease":true,"tag_name":"v1.0.0"}"#)
     assert prerelease is .Err(_)
@@ -94,18 +94,18 @@ test "only the requested checksum and one regular archive member qualify" {
 
 test "atomic pointer switch and rollback preserve the previous release" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("dockd-release-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-release-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.join("observer")?
         for tag in ["v1.0.0", "v1.1.0"] {
             std.sys.Fs.make_dir_all("$root/releases/$tag")?
-            put_text("$root/releases/$tag/dockd", tag)?
+            put_text("$root/releases/$tag/blood-fleet", tag)?
             point_release(root, tag)?
-            assert read_text("$root/current/dockd")? == tag
+            assert read_text("$root/current/blood-fleet")? == tag
         }
         point_release(root, "v1.0.0")?
-        assert read_text("$root/current/dockd")? == "v1.0.0"
-        assert read_text("$root/releases/v1.1.0/dockd")? == "v1.1.0"
+        assert read_text("$root/current/blood-fleet")? == "v1.0.0"
+        assert read_text("$root/releases/v1.1.0/blood-fleet")? == "v1.1.0"
     }
 }
 
@@ -120,7 +120,7 @@ priv layer SimulatedCutover(trace: str, failure: str): Cutover needs { std.sys.F
 
 test "retirement plan is inert and removal follows all four successful archives" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("dockd-plan-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-plan-")?
         defer std.r#test.TempDir.close(move tmp)?
         let trace = tmp.join("log")?
         provide { SimulatedCutover(trace, "") } {
@@ -134,7 +134,7 @@ test "retirement plan is inert and removal follows all four successful archives"
 
 test "failure restores attempted projects in reverse order" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("dockd-recovery-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-recovery-")?
         defer std.r#test.TempDir.close(move tmp)?
         let trace = tmp.join("log")?
         provide { SimulatedCutover(trace, "archive/worker-c") } {
@@ -150,19 +150,19 @@ priv layer FixtureUnits(root: str, success: bool): ObserverUnits needs { std.sys
     fn restart(manager: bool) fails { OpsError } {
         if !manager { fail invalid() }
         let previous = read_text("$root/trace") ?? ""
-        put_text("$root/trace", "$previous${read_text("$root/current/dockd")?}\n")?
+        put_text("$root/trace", "$previous${read_text("$root/current/blood-fleet")?}\n")?
     }
     fn healthy() -> bool { success }
 }
 
 test "failed health and interrupted activation both restore and quarantine the candidate" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("dockd-activation-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-activation-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.join("app")?
         for tag in ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0"] {
             std.sys.Fs.make_dir_all("$root/releases/$tag")?
-            put_text("$root/releases/$tag/dockd", tag)?
+            put_text("$root/releases/$tag/blood-fleet", tag)?
         }
         point_release(root, "v1.0.0")?
         provide { FixtureUnits(root, false) } {
@@ -174,20 +174,20 @@ test "failed health and interrupted activation both restore and quarantine the c
             put_text("$root/pending", "v1.0.0 v1.2.0")?
             point_release(root, "v1.2.0")?
             restore_release(root, true)?
-            assert read_text("$root/current/dockd")? == "v1.0.0"
+            assert read_text("$root/current/blood-fleet")? == "v1.0.0"
             assert read_text("$root/failed-v1.2.0")? == "v1.0.0"
         }
         provide { FixtureUnits(root, true) } {
             assert activate_release(root, "v1.0.0", "v1.3.0", true)? == 0
             assert !path_exists("$root/pending")
-            assert read_text("$root/current/dockd")? == "v1.3.0"
+            assert read_text("$root/current/blood-fleet")? == "v1.3.0"
         }
     }
 }
 
 test "reports require the credential and sample identity of the addressed collector" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("dockd-report-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-report-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.join("private")?
         std.sys.Fs.make_dir_all(root)?

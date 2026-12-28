@@ -1,6 +1,6 @@
-namespace dockd
+namespace blood_fleet
 
-// Route IDs for `DockdManagerApp`
+// Route IDs for `BloodFleetManagerApp`
 priv const ROUTE_UI: u32 = 1
 priv const ROUTE_ASSET_DOM_JS: u32 = 2
 priv const ROUTE_ASSET_WASM: u32 = 3
@@ -36,7 +36,7 @@ priv fn check_agent_auth(req: http.Request, expected_token: str) -> bool {
 }
 
 // Use only the matching agent's last sample. Never invent running state from Git.
-priv fn reported_containers(heartbeats: Vec<dockd_ui.AgentHeartbeat>, host: str, stack: str) -> Vec<dockd_ui.ContainerSummary> {
+priv fn reported_containers(heartbeats: Vec<blood_fleet_ui.AgentHeartbeat>, host: str, stack: str) -> Vec<blood_fleet_ui.ContainerSummary> {
     for hb in heartbeats {
         if hb.host != host { continue }
         let report = try { std.json.decode<AgentHeartbeatPayload>(hb.status_json)? } catch {
@@ -50,22 +50,22 @@ priv fn reported_containers(heartbeats: Vec<dockd_ui.AgentHeartbeat>, host: str,
     []
 }
 
-priv fn build_overview(repo_root: str, observe: bool) -> dockd_ui.OverviewResponse
+priv fn build_overview(repo_root: str, observe: bool) -> blood_fleet_ui.OverviewResponse
     needs { RepoRead, ComposeExec, Journal, AgentStore }
     fails { OpsError, ComposeError }
 {
     let heartbeats = AgentStore.list_heartbeats()?
     let hosts = all_hosts()
-    let stack_views: Vec<dockd_ui.StackView> = []
-    let lint_views: Vec<dockd_ui.LintItemView> = []
+    let stack_views: Vec<blood_fleet_ui.StackView> = []
+    let lint_views: Vec<blood_fleet_ui.LintItemView> = []
 
     for h in hosts {
         let loaded = load_host_stacks(repo_root, h)?
         let base = std.path.join(repo_root, h.repo_subdir())
         for item in loaded {
-            let svcs: Vec<dockd_ui.ServiceView> = []
+            let svcs: Vec<blood_fleet_ui.ServiceView> = []
             for s in item.spec.services {
-                svcs.push(dockd_ui.ServiceView {
+                svcs.push(blood_fleet_ui.ServiceView {
                     name: s.name.clone(),
                     image: s.image.clone(),
                     policy: s.policy.label(),
@@ -77,7 +77,7 @@ priv fn build_overview(repo_root: str, observe: bool) -> dockd_ui.OverviewRespon
             } else {
                 reported_containers(heartbeats, h.name(), item.spec.name)
             }
-            stack_views.push(dockd_ui.StackView {
+            stack_views.push(blood_fleet_ui.StackView {
                 host: h.name(),
                 name: item.spec.name.clone(),
                 compose_file: item.spec.compose_file.clone(),
@@ -91,7 +91,7 @@ priv fn build_overview(repo_root: str, observe: bool) -> dockd_ui.OverviewRespon
                     .Error => "error",
                     .Warn => "warn",
                 }
-                lint_views.push(dockd_ui.LintItemView {
+                lint_views.push(blood_fleet_ui.LintItemView {
                     host: f.host.name(),
                     stack: f.stack.clone(),
                     service: f.service.clone(),
@@ -106,7 +106,7 @@ priv fn build_overview(repo_root: str, observe: bool) -> dockd_ui.OverviewRespon
     let recent_runs = Journal.recent_runs(.Primary, 15)?
     let recent_commands = AgentStore.recent_commands(15)?
 
-    dockd_ui.OverviewResponse {
+    blood_fleet_ui.OverviewResponse {
         observe,
         stacks: stack_views,
         lint: lint_views,
@@ -122,7 +122,7 @@ priv fn handle_ssr_ui(repo_root: str, observe: bool) -> http.Response
     try {
         let ov = build_overview(repo_root, observe)?
         let ov_json = std.json.encode(ov)
-        let html = dockd_ui.render_page_html(ov_json)
+        let html = blood_fleet_ui.render_page_html(ov_json)
         http.Response.ok(move html).with_content_type("text/html; charset=utf-8")
     } catch {
         OpsError { op, detail } => http.Response.error_json(500, op, detail),
@@ -170,7 +170,7 @@ priv fn handle_homepage(repo_root: str, observe: bool) -> http.Response
         for f in ov.lint {
             if f.severity == "error" { errs += 1 } else { warns += 1 }
         }
-        http.Response.json(200, dockd_ui.HomepageStatsResponse {
+        http.Response.json(200, blood_fleet_ui.HomepageStatsResponse {
             total_stacks: ov.stacks.len(),
             total_services: total_svcs,
             lint_errors: errs,
@@ -193,7 +193,7 @@ priv fn handle_logs(repo_root: str, host_name: str, stack: str) -> http.Response
         let sdir = std.path.join(std.path.join(repo_root, host.repo_subdir()), stack)
         let res: Result<str, OpsError> = try ComposeExec.compose_logs(sdir, 120)
         return match res {
-            .Ok(text) => http.Response.json(200, dockd_ui.LogsResponse {
+            .Ok(text) => http.Response.json(200, blood_fleet_ui.LogsResponse {
                 queued: false,
                 command_id: 0,
                 host: host.name(),
@@ -205,7 +205,7 @@ priv fn handle_logs(repo_root: str, host_name: str, stack: str) -> http.Response
     }
     let cid_res: Result<i64, OpsError> = try AgentStore.enqueue_command(host, "logs", stack, false)
     match cid_res {
-        .Ok(cid) => http.Response.json(202, dockd_ui.LogsResponse {
+        .Ok(cid) => http.Response.json(202, blood_fleet_ui.LogsResponse {
             queued: true,
             command_id: cid,
             host: host.name(),
@@ -232,7 +232,7 @@ priv fn handle_releases(repo_root: str, host_name: str, stack: str) -> http.Resp
             StackFlags { auto_update: false, has_sibling_compose: sibling },
         )?
         let seen: Set<str> = Set.new()
-        let out: Vec<dockd_ui.ReleaseInfo> = []
+        let out: Vec<blood_fleet_ui.ReleaseInfo> = []
         for svc in spec.services {
             if !svc.image.is_empty() && !seen.contains(svc.image) {
                 seen.insert(svc.image.clone())
@@ -241,7 +241,7 @@ priv fn handle_releases(repo_root: str, host_name: str, stack: str) -> http.Resp
                 }
             }
         }
-        http.Response.json(200, dockd_ui.ReleasesResponse {
+        http.Response.json(200, blood_fleet_ui.ReleasesResponse {
             host: host.name(),
             stack: stack.clone(),
             releases: out,
@@ -252,10 +252,10 @@ priv fn handle_releases(repo_root: str, host_name: str, stack: str) -> http.Resp
     }
 }
 
-priv fn decode_action(req: http.Request) -> Option<dockd_ui.ActionRequest> {
+priv fn decode_action(req: http.Request) -> Option<blood_fleet_ui.ActionRequest> {
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     try {
-        .Some(std.json.decode<dockd_ui.ActionRequest>(raw)?)
+        .Some(std.json.decode<blood_fleet_ui.ActionRequest>(raw)?)
     } catch {
         std.json.Bad { .. } => .None,
     }
@@ -278,7 +278,7 @@ priv fn handle_action(repo_root: str, action: str, req: http.Request) -> http.Re
     if !(host is .Primary) {
         let res: Result<i64, OpsError> = try AgentStore.enqueue_command(host, action, body.stack, body.apply)
         return match res {
-            .Ok(cid) => http.Response.json(202, dockd_ui.ActionResponse {
+            .Ok(cid) => http.Response.json(202, blood_fleet_ui.ActionResponse {
                 queued: true,
                 command_id: cid,
                 ok: true,
@@ -293,7 +293,7 @@ priv fn handle_action(repo_root: str, action: str, req: http.Request) -> http.Re
         match action {
             "sync" => {
                 let out = reconcile_sync(repo_root, host, body.apply)?
-                http.Response.json(200, dockd_ui.ActionResponse {
+                http.Response.json(200, blood_fleet_ui.ActionResponse {
                     queued: false,
                     command_id: 0,
                     ok: !(out is .BlockedMount { .. } || out is .BlockedDirty { .. }),
@@ -303,7 +303,7 @@ priv fn handle_action(repo_root: str, action: str, req: http.Request) -> http.Re
             "update" => {
                 let target: Option<str> = if body.stack.is_empty() { .None } else { .Some(body.stack.clone()) }
                 let rep = reconcile_update(repo_root, host, target, body.apply)?
-                http.Response.json(200, dockd_ui.ActionResponse {
+                http.Response.json(200, blood_fleet_ui.ActionResponse {
                     queued: false,
                     command_id: 0,
                     ok: rep.blocked_mount.is_none(),
@@ -315,7 +315,7 @@ priv fn handle_action(repo_root: str, action: str, req: http.Request) -> http.Re
                     return http.Response.error_json(400, "missing_stack", "rollback requires stack")
                 }
                 let out = rollback_stack(repo_root, host, body.stack, body.apply)?
-                http.Response.json(200, dockd_ui.ActionResponse {
+                http.Response.json(200, blood_fleet_ui.ActionResponse {
                     queued: false,
                     command_id: 0,
                     ok: !(out is .NoSnapshot || out is .BlockedMount { .. }),
@@ -345,7 +345,7 @@ priv fn handle_agent_heartbeat(req: http.Request, expected_token: str) -> http.R
     }
     try {
         AgentStore.upsert_heartbeat(host, raw)?
-        http.Response.json(200, dockd_ui.AckResponse { ok: true })
+        http.Response.json(200, blood_fleet_ui.AckResponse { ok: true })
     } catch {
         OpsError { op, detail } => http.Response.error_json(500, op, detail),
     }
@@ -383,7 +383,7 @@ priv fn handle_agent_result(req: http.Request, expected_token: str) -> http.Resp
     }
     try {
         AgentStore.complete_command(payload.id, payload.ok, payload.output)?
-        http.Response.json(200, dockd_ui.AckResponse { ok: true })
+        http.Response.json(200, blood_fleet_ui.AckResponse { ok: true })
     } catch {
         OpsError { op, detail } => http.Response.error_json(500, op, detail),
     }
@@ -396,13 +396,13 @@ priv fn observer_route(id: u32) -> bool {
     id == ROUTE_AGENT_HEARTBEAT
 }
 
-pub layer DockdManagerApp(cfg: ManagerConfig): http.App
+pub layer BloodFleetManagerApp(cfg: ManagerConfig): http.App
     needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, AgentStore, ReleaseNotes, Notify, std.sys.Clock, std.sys.Fs }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_UI)?
         b.add(.Get, "/assets/blood-dom.min.js", ROUTE_ASSET_DOM_JS)?
-        b.add(.Get, "/assets/dockd-ui.wasm", ROUTE_ASSET_WASM)?
+        b.add(.Get, "/assets/blood-fleet-ui.wasm", ROUTE_ASSET_WASM)?
         b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
         b.add(.Get, "/api/overview", ROUTE_OVERVIEW)?
         b.add(.Get, "/api/homepage", ROUTE_HOMEPAGE)?
@@ -424,8 +424,8 @@ pub layer DockdManagerApp(cfg: ManagerConfig): http.App
         match req.route_id() {
             ROUTE_UI => handle_ssr_ui(cfg.repo_root, cfg.observe),
             ROUTE_ASSET_DOM_JS => handle_asset(cfg.assets_dir, "blood-dom.min.js", "application/javascript; charset=utf-8"),
-            ROUTE_ASSET_WASM => handle_asset(cfg.assets_dir, "dockd-ui.wasm", "application/wasm"),
-            ROUTE_HEALTHZ => http.Response.json(200, dockd_ui.HealthResponse { status: "ok", version: "0.10.0" }),
+            ROUTE_ASSET_WASM => handle_asset(cfg.assets_dir, "blood-fleet-ui.wasm", "application/wasm"),
+            ROUTE_HEALTHZ => http.Response.json(200, blood_fleet_ui.HealthResponse { status: "ok", version: "0.10.0" }),
             ROUTE_OVERVIEW => handle_overview(cfg.repo_root, cfg.observe),
             ROUTE_HOMEPAGE => handle_homepage(cfg.repo_root, cfg.observe),
             ROUTE_LOGS => {

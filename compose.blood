@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 @derive(Eq, Show)
 pub struct ComposeError {
@@ -253,7 +253,7 @@ pub fn lint_stack(stack: StackSpec, raw_yaml: str) -> Vec<LintFinding> {
             service: "",
             rule: "no-var-interpolation",
             severity: .Warn,
-            message: "found unescaped Compose variable interpolation; prefer direct env_file under /etc/dockd/secrets/",
+            message: "found unescaped Compose variable interpolation; prefer direct env_file under /etc/blood-fleet/secrets/",
         })
     }
 
@@ -296,14 +296,14 @@ pub fn lint_stack(stack: StackSpec, raw_yaml: str) -> Vec<LintFinding> {
             }
 
             for ef in svc.env_files {
-                if !ef.starts_with("/etc/dockd/secrets/") {
+                if !ef.starts_with("/etc/blood-fleet/secrets/") {
                     findings.push(LintFinding {
                         host: stack.host,
                         stack: stack.name.clone(),
                         service: svc.name.clone(),
                         rule: "secrets-in-etc",
                         severity: .Error,
-                        message: "env_file '$ef' is outside /etc/dockd/secrets/",
+                        message: "env_file '$ef' is outside /etc/blood-fleet/secrets/",
                     })
                 }
             }

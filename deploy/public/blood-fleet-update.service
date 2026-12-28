@@ -1,0 +1,17 @@
+[Unit]
+Description=Verify and install stable public BloodFleet releases
+After=network-online.target
+ConditionPathExists=/etc/blood-fleet/public-updates
+
+[Service]
+Type=oneshot
+Environment=GH_CONFIG_DIR=/run/blood-fleet-update/gh
+Environment=HOME=/run/blood-fleet-update
+UnsetEnvironment=GH_TOKEN GITHUB_TOKEN
+RuntimeDirectory=blood-fleet-update
+ExecStart=/usr/bin/flock -n /run/blood-fleet-update.lock /opt/blood-fleet/current/blood-fleet self-update --apply
+TimeoutStartSec=12min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/blood-fleet /run

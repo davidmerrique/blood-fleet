@@ -1,4 +1,4 @@
-namespace dockd_ui
+namespace blood_fleet_ui
 
 priv fn fold_ascii(value: str) -> str {
     let result = ""
@@ -36,7 +36,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 v.div { v =>
                     v.class("brand")
                     brand(mut v)
-                    v.text("dockd")
+                    v.text("BloodFleet")
                 }
                 v.nav { v =>
                     v.button { v =>

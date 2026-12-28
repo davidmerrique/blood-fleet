@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 // Controller only. Commands and targets come from this fixed inventory.
 priv service Cutover {
@@ -7,7 +7,7 @@ priv service Cutover {
 
 priv fn remote(host: HostTarget, command: str) -> str needs { std.sys.Process } fails { OpsError } {
     // Use dedicated SSH aliases. Connection details belong in the operator's SSH config.
-    let target = "dockd-${host.name()}"
+    let target = "blood-fleet-${host.name()}"
     run_cmd("", "ssh", ["-o", "BatchMode=yes", target, command.clone()])?.trim()
 }
 
@@ -25,19 +25,19 @@ priv layer SshCutover: Cutover needs { std.sys.Process } {
                 if remote(host, "hostname -s")? != host.name() || compose_remote(host, "config --services")? != service {
                     fail OpsError { op: "arcane", detail: "unexpected target or additional services" }
                 }
-                let _ = remote(host, "systemctl is-active --quiet dockd-sample")?
+                let _ = remote(host, "systemctl is-active --quiet blood-fleet-sample")?
                 let _ = compose_remote(host, "config -q")?
             }
             "healthy" => {
-                if remote(.Primary, "curl -fsS --max-time 10 -H \"Host: $$(cat /etc/dockd-domain)\" http://127.0.0.1:18780/healthz")? != "ok" { fail invalid() }
-                let _ = remote(.Primary, "systemctl is-active --quiet dockd")?
-                let _ = remote(.Primary, "test -s /var/lib/dockd/owner.json")?
+                if remote(.Primary, "curl -fsS --max-time 10 -H \"Host: $$(cat /etc/blood-fleet-domain)\" http://127.0.0.1:18780/healthz")? != "ok" { fail invalid() }
+                let _ = remote(.Primary, "systemctl is-active --quiet blood-fleet")?
+                let _ = remote(.Primary, "test -s /var/lib/blood-fleet/owner.json")?
                 if !remote(.Primary, "git -C /srv/compose status --porcelain")?.is_empty() { fail invalid() }
             }
             "gate" => {
-                let _ = remote(.Primary, "test -f /etc/dockd/enable-management")?
-                let _ = remote(.Primary, "test ! -e /var/lib/dockd-control/history.db.pending")?
-                for unit in ["dockd-coordinate@sync.timer", "dockd-coordinate@nightly.timer"] {
+                let _ = remote(.Primary, "test -f /etc/blood-fleet/enable-management")?
+                let _ = remote(.Primary, "test ! -e /var/lib/blood-fleet-control/history.db.pending")?
+                for unit in ["blood-fleet-coordinate@sync.timer", "blood-fleet-coordinate@nightly.timer"] {
                     let _ = remote(.Primary, "systemctl is-active --quiet $unit")?
                 }
                 for unit in ["stacks-update.timer", "stacks-sync.timer", "stacks-update.service", "stacks-sync.service"] {

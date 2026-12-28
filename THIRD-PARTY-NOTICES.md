@@ -2,7 +2,7 @@
 
 ## Blood and blood-web
 
-dockd uses [Blood 0.0.25](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46)
+BloodFleet uses [Blood 0.0.25](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46)
 and [blood-web](https://github.com/anomalyco/blood-web/tree/c5a040364734a80a847bca44cd63f6c66fcfdd15),
 including the bundled browser runtime `assets/blood-dom.min.js`.
 Both projects carry the same MIT notice.

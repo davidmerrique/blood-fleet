@@ -1,6 +1,6 @@
-namespace dockd
+namespace blood_fleet
 
-// The production app is independent of DockdManagerApp. There is no Docker,
+// The production app is independent of BloodFleetManagerApp. There is no Docker,
 // command queue or write-capable reconciliation layer in its capabilities.
 @derive(std.Json)
 priv struct Sample {
@@ -8,10 +8,10 @@ priv struct Sample {
     system: str,
     mount_ok: bool,
     error: bool = false,
-    stacks: Vec<dockd_ui.StackView>,
-    lint: Vec<dockd_ui.LintItemView>,
+    stacks: Vec<blood_fleet_ui.StackView>,
+    lint: Vec<blood_fleet_ui.LintItemView>,
     nightly: str = "",
-    logs: Vec<dockd_ui.LogsResponse> = [],
+    logs: Vec<blood_fleet_ui.LogsResponse> = [],
 }
 
 @derive(std.Json)
@@ -32,8 +32,8 @@ priv fn connectivity(elapsed: i64, error: bool) -> str {
     if elapsed > 90 { "Disconnected" } else if elapsed > 35 { "Stale" } else if error { "Inspect failed" } else { "Online" }
 }
 
-priv fn fleet(p: Paths) -> dockd_ui.OverviewResponse needs { std.sys.Fs, std.sys.Clock } {
-    let view = dockd_ui.OverviewResponse {
+priv fn fleet(p: Paths) -> blood_fleet_ui.OverviewResponse needs { std.sys.Fs, std.sys.Clock } {
+    let view = blood_fleet_ui.OverviewResponse {
         observe: true, live: true, stacks: [], lint: [], heartbeats: [], recent_runs: [], recent_commands: [],
     }
     for h in all_hosts() {
@@ -42,7 +42,7 @@ priv fn fleet(p: Paths) -> dockd_ui.OverviewResponse needs { std.sys.Fs, std.sys
         let path = "${p.runtime}/sample-$host"
         let connection = connectivity(age(path), report.error)
         let seen = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
-        view.heartbeats.push(dockd_ui.AgentHeartbeat {
+        view.heartbeats.push(blood_fleet_ui.AgentHeartbeat {
             host: host.clone(), connection, system: report.system.clone(), status_json: "", seen_at_ns: seen,
         })
         if h is .Primary { view.nightly = report.nightly.clone() }
@@ -101,11 +101,11 @@ priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
             put_text("${p.runtime}/watch-$host-$name", "1")?
             let path = "${p.runtime}/logs-$host-$name"
             let lines = if age(path) < 22 { read_text(path)? } else { "Waiting for the next agent sample…" }
-            return http.Response.json(200, dockd_ui.LogsResponse {
+            return http.Response.json(200, blood_fleet_ui.LogsResponse {
                 queued: false, command_id: 0, host: host.clone(), stack: name.clone(), logs: lines,
             })
         }
-        let releases: Vec<dockd_ui.ReleaseInfo> = []
+        let releases: Vec<blood_fleet_ui.ReleaseInfo> = []
         let seen: Set<str> = Set.new()
         for svc in st.services {
             if !svc.image.is_empty() && !seen.contains(svc.image) {
@@ -113,15 +113,15 @@ priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
                 if ReleaseNotes.latest_release(svc.image) is .Some(info) { releases.push(move info) }
             }
         }
-        return http.Response.json(200, dockd_ui.ReleasesResponse { host: host.clone(), stack: name.clone(), releases })
+        return http.Response.json(200, blood_fleet_ui.ReleasesResponse { host: host.clone(), stack: name.clone(), releases })
     }
     http.Response.error_json(404, "unknown", "Unknown stack")
 }
 
 priv fn sign_in_page() -> http.Response {
-    let page = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · dockd</title>
+    let page = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · BloodFleet</title>
 <style>body{color-scheme:dark;background:#0f1012;color:#f4f4f5;display:grid;place-items:center;min-height:90vh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:#bcbcc5;line-height:1.5}</style>
-<main><h1>dockd</h1><button data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on Primary." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Read only</p></main><script src="/login.js"></script></html>
+<main><h1>BloodFleet</h1><button data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on Primary." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Read only</p></main><script src="/login.js"></script></html>
 "#
     http.Response.ok(page).with_content_type("text/html; charset=utf-8")
 }
@@ -158,10 +158,10 @@ priv fn serve_request(p: Paths, req: http.Request) -> http.Response
     match id {
         6 => {
             let view = fleet(p)
-            http.Response.ok(dockd_ui.render_page_html(std.json.encode(view))).with_content_type("text/html; charset=utf-8")
+            http.Response.ok(blood_fleet_ui.render_page_html(std.json.encode(view))).with_content_type("text/html; charset=utf-8")
         }
         7 => handle_asset(p.assets, "blood-dom.min.js", "application/javascript"),
-        8 => handle_asset(p.assets, "dockd-ui.wasm", "application/wasm"),
+        8 => handle_asset(p.assets, "blood-fleet-ui.wasm", "application/wasm"),
         9 => http.Response.json(200, fleet(p)),
         10 | 11 => live_read(p, req.param(0) ?? "", req.param(1) ?? "", id == 10)?,
         _ => http.Response.error_json(404, "missing", "Unknown route"),
@@ -179,7 +179,7 @@ priv layer ObserverGateway(p: Paths): http.App
         b.add(.Get, "/login.js", 5)?
         b.add(.Get, "/", 6)?
         b.add(.Get, "/assets/blood-dom.min.js", 7)?
-        b.add(.Get, "/assets/dockd-ui.wasm", 8)?
+        b.add(.Get, "/assets/blood-fleet-ui.wasm", 8)?
         b.add(.Get, "/api/overview", 9)?
         b.add(.Get, "/api/logs/{host}/{stack}", 10)?
         b.add(.Get, "/api/releases/{host}/{stack}", 11)?

@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 /// Enforce capability at process entry. Unknown or absent modes fail closed.
 pub fn permits(mode: str, verb: str) -> bool {

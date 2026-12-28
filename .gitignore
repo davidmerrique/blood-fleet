@@ -6,8 +6,8 @@
 *.exp
 *.o
 *.obj
-/dockd
-assets/dockd-ui.wasm
+/blood-fleet
+assets/blood-fleet-ui.wasm
 
 /dist/
 

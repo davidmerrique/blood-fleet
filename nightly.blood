@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 @derive(std.Json)
 priv struct Prediction {
@@ -22,7 +22,7 @@ priv fn compare_run(prediction: Prediction, today: str, actual: Vec<str>) -> str
     note
 }
 
-priv fn nightly(p: Paths, stacks: Vec<dockd_ui.StackView>) -> str
+priv fn nightly(p: Paths, stacks: Vec<blood_fleet_ui.StackView>) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { OpsError }
 {

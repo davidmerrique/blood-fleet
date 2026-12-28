@@ -1,4 +1,4 @@
-namespace dockd
+namespace blood_fleet
 
 priv fn trial_request(path: str, post: bool, status: str) needs { std.sys.Process } fails { OpsError } {
     let args: Vec<str> = ["-q", "-sS", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}"]
@@ -14,7 +14,7 @@ priv fn verify_trial(live: bool) -> u8
     let base = "http://127.0.0.1:18781"
     let health = run_cmd("", "curl", ["-q", "-fsS", "--retry", "5", "--retry-connrefused", "$base/healthz"])?
     if (json_str_field(health, "status") ?? "") != "ok" { fail invalid() }
-    for asset in ["/assets/blood-dom.min.js", "/assets/dockd-ui.wasm"] { trial_request(asset, false, "200")? }
+    for asset in ["/assets/blood-dom.min.js", "/assets/blood-fleet-ui.wasm"] { trial_request(asset, false, "200")? }
     if !run_cmd("", "curl", ["-q", "-fsS", "$base/"])?.contains("Read only") { fail invalid() }
     for path in ["action/sync", "action/update", "action/rollback", "agent/poll/worker-a", "agent/result"] {
         trial_request("/api/$path", true, "403")?
@@ -22,7 +22,7 @@ priv fn verify_trial(live: bool) -> u8
     trial_request("/api/agent/heartbeat", true, "401")?
     trial_request("/api/logs/primary/arcane", false, "403")?
     let raw = run_cmd("", "curl", ["-q", "-fsS", "$base/api/overview"])?
-    let page = try { std.json.decode<dockd_ui.OverviewResponse>(raw)? } catch { _ => fail invalid() }
+    let page = try { std.json.decode<blood_fleet_ui.OverviewResponse>(raw)? } catch { _ => fail invalid() }
     if !page.observe || !page.recent_commands.is_empty() || !page.recent_runs.is_empty() { fail invalid() }
     if live {
         if page.heartbeats.len() != 3 { fail invalid() }

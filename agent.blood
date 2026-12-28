@@ -1,11 +1,11 @@
-namespace dockd
+namespace blood_fleet
 
-/// Wire payloads exchanged between outbound CT agents and `dockd manager`.
+/// Wire payloads exchanged between outbound CT agents and `blood-fleet manager`.
 @derive(Eq, Show, std.Json)
 pub struct StackHeartbeatItem {
     pub stack: str,
     pub compose_file: str,
-    pub containers: Vec<dockd_ui.ContainerSummary>,
+    pub containers: Vec<blood_fleet_ui.ContainerSummary>,
 }
 
 @derive(Eq, Show, std.Json)
@@ -18,7 +18,7 @@ pub struct AgentHeartbeatPayload {
 @derive(Eq, Show, std.Json)
 pub struct AgentPollResponse {
     pub has_command: bool,
-    pub command: Option<dockd_ui.AgentCommand>,
+    pub command: Option<blood_fleet_ui.AgentCommand>,
 }
 
 @derive(Eq, Show, std.Json)
@@ -42,7 +42,7 @@ pub struct AgentConfig {
 /// Agents never bind a listening socket.
 pub service AgentTransport {
     fn send_heartbeat(manager_url: str, token: str, payload: AgentHeartbeatPayload) fails { OpsError };
-    fn poll_command(manager_url: str, token: str, host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError };
+    fn poll_command(manager_url: str, token: str, host: HostTarget) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError };
     fn send_result(manager_url: str, token: str, result: AgentResultPayload) fails { OpsError };
 }
 
@@ -105,7 +105,7 @@ pub fn agent_tick(cfg: AgentConfig) -> AgentTickSummary
     }
 }
 
-priv fn execute_agent_command(repo_root: str, host: HostTarget, cmd: dockd_ui.AgentCommand) -> (bool, str)
+priv fn execute_agent_command(repo_root: str, host: HostTarget, cmd: blood_fleet_ui.AgentCommand) -> (bool, str)
     needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, Notify, std.sys.Clock }
 {
     let sdir = std.path.join(std.path.join(repo_root, host.repo_subdir()), cmd.stack)
@@ -157,16 +157,16 @@ pub fn run_agent_loop(cfg: AgentConfig) -> u8
         let tick_ok = try {
             let summary = agent_tick(cfg)?
             if summary.executed_command_id is .Some(cid) {
-                std.sys.Stdio.eprintln("dockd-agent[${cfg.host.name()}]: executed command #$cid (ok=${summary.command_ok})")
+                std.sys.Stdio.eprintln("blood-fleet-agent[${cfg.host.name()}]: executed command #$cid (ok=${summary.command_ok})")
             }
             true
         } catch {
             OpsError { op, detail } => {
-                std.sys.Stdio.eprintln("dockd-agent[${cfg.host.name()}]: error ($op): $detail")
+                std.sys.Stdio.eprintln("blood-fleet-agent[${cfg.host.name()}]: error ($op): $detail")
                 false
             }
             ComposeError { stack, message } => {
-                std.sys.Stdio.eprintln("dockd-agent[${cfg.host.name()}]: compose error ($stack): $message")
+                std.sys.Stdio.eprintln("blood-fleet-agent[${cfg.host.name()}]: compose error ($stack): $message")
                 false
             }
         }
@@ -217,7 +217,7 @@ pub layer CurlAgentTransport: AgentTransport needs { std.sys.Process } {
         let _ = curl_post_json("$base/api/agent/heartbeat", token, body)?
     }
 
-    fn poll_command(manager_url: str, token: str, host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
+    fn poll_command(manager_url: str, token: str, host: HostTarget) -> Option<blood_fleet_ui.AgentCommand> fails { OpsError } {
         let base = trim_trailing_slash(manager_url)
         let raw = curl_post_json("$base/api/agent/poll/${host.name()}", token, "{}")?
         let decoded = try { std.json.decode<AgentPollResponse>(raw)? } catch {

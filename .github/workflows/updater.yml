@@ -19,4 +19,4 @@ jobs:
       - name: Validate public update unit and opt-in installer
         run: |
           sh -n deploy/public/enable.sh
-          systemd-analyze verify deploy/public/dockd-update.{service,timer}
+          systemd-analyze verify deploy/public/blood-fleet-update.{service,timer}

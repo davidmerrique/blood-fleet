@@ -35,18 +35,18 @@ jobs:
           git diff --exit-code package.lock
           (
             dir=$(mktemp -d)
-            DOCKD_AGENT_TOKEN=$(openssl rand -hex 32) ./dockd observe --repo "$dir" --db "$dir/trial.db" --port 18781 &
+            BLOOD_FLEET_AGENT_TOKEN=$(openssl rand -hex 32) ./blood-fleet observe --repo "$dir" --db "$dir/trial.db" --port 18781 &
             manager=$!
             trap 'kill "$manager"; rm -rf "$dir"' EXIT
-            ./dockd verify
+            ./blood-fleet verify
           )
           sh deploy/manage/retry.sh
           sh deploy/rehearse.sh
           sh deploy/package.sh
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$(./dockd version)" = "$GITHUB_REF_NAME"; fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$(./blood-fleet version)" = "$GITHUB_REF_NAME"; fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: dockd-linux-x86_64
+          name: blood-fleet-linux-x86_64
           path: dist/*
           if-no-files-found: error
   release:
@@ -60,21 +60,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: dockd-linux-x86_64
+          name: blood-fleet-linux-x86_64
       - name: Attest stable public releases
         if: github.event.repository.private == false
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-path: dockd-linux-x86_64.tar.gz
+          subject-path: blood-fleet-linux-x86_64.tar.gz
       - name: Attach public verification bundle
         if: github.event.repository.private == false
         env:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
-        run: cp "$BUNDLE" dockd-linux-x86_64.tar.gz.json
+        run: cp "$BUNDLE" blood-fleet-linux-x86_64.tar.gz.json
       - name: Publish the verified release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum -c dockd-linux-x86_64.tar.gz.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dockd-linux-x86_64.tar.gz*
+          sha256sum -c blood-fleet-linux-x86_64.tar.gz.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes blood-fleet-linux-x86_64.tar.gz*
