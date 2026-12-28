@@ -1,0 +1,75 @@
+namespace blood_fleet
+
+test "schedule opt-in and opt-out preserve sibling stacks and never catch up a new past time" {
+    let raw = "# BloodFleet daily 03:00 -\n# preserve this comment\n\ndocs\ncache # shared\n"
+    let policy = daily_policy(raw)?
+    assert policy.time == "03:00" && policy.stacks.len() == 2
+    assert !schedule_due(policy, "2026-01-04", "02:59", "2026-01-03")
+    assert schedule_due(policy, "2026-01-04", "03:00", "2026-01-03")
+    assert !schedule_due(policy, "2026-01-04", "03:01", "2026-01-04")
+    let change = blood_fleet_ui.Edit { stack: "web", daily: "02:10", enabled: true }
+    let added = daily_text(raw, change, "2026-01-04", "03:20")?
+    let next = daily_policy(added)?
+    assert next.stacks.len() == 3 && next.stacks.contains("web")
+    assert added.contains("# preserve this comment")
+    assert !schedule_due(next, "2026-01-04", "04:00", "")
+    assert schedule_due(next, "2026-01-05", "02:11", "2026-01-04")
+    let removed = daily_policy(daily_text(added, blood_fleet_ui.Edit { enabled: false, stack: "cache", daily: "06:00" }, "2026-01-04", "04:00")?)?
+    assert !removed.stacks.contains("cache") && removed.stacks.contains("docs") && removed.stacks.contains("web")
+    assert schedule_due(removed, "2026-01-04", "06:00", "")
+}
+
+test "malformed schedules and limited editors cannot authorize a nightly run" {
+    for s in ["", "03:90", "24:00", "2:00", "03:00:10", "00: 2", "00:0a"] {
+        assert !blood_fleet_ui.valid_time(s)
+    }
+    assert blood_fleet_ui.valid_time("00:00") && blood_fleet_ui.valid_time("23:59")
+    for bad in ["docs\n", "# BloodFleet daily 03:00 -\ndocs\ndocs", "# BloodFleet daily 03:00 -\n../web", "# BloodFleet daily 03:00 -\n# BloodFleet daily 04:00 -"] {
+        let parsed: Result<DailyPolicy, OpsError> = try daily_policy(bad)
+        assert parsed is .Err(_)
+    }
+    let limited: Result<EditPolicy, OpsError> = try scoped_editor(EditPolicy { mode: "files", stack: "docs" }, "docs", "schedule")
+    assert limited is .Err(_)
+    assert scoped_editor(EditPolicy { mode: "files", stack: "*" }, "docs", "schedule")?.mode == "schedule"
+    assert !permits("operate", "scheduled") && permits("manage", "scheduled")
+    assert !edit_allowed("schedule", blood_fleet_ui.Edit { daily: "04:30", compose: "unsafe" })
+}
+
+priv layer PublishedTag(digest: str): RegistryCheck {
+    fn probe_manifest_digest(_oci: OciRef) -> DigestProbe { .Digest { value: digest.clone() } }
+}
+
+test "scheduled run downloads changed services once, verifies them and skips the next pass" {
+    provide { std.sys.Host, LiveRepoRead, LiveComposeExec, MountHealthy, NullJournal } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-nightly-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("example")?
+        let dir = "$root/stacks/web"
+        std.sys.Fs.make_dir_all(dir)?
+        let raw = "# BloodFleet daily 03:00 -\nweb\n"
+        put_text("$root/stacks/auto-update.txt", raw)?
+        let name = nonce()?
+        let yaml = "name: auto${name[0..12]}\nservices:\n  site:\n    image: alpine:3.18\n    command: [sleep, '300']\n"
+        put_text("$dir/compose.yaml", yaml)?
+        let project = read_project(root, .Primary, "web")?
+        assert project.compose == yaml && daily_policy(raw)?.stacks == ["web"]
+        if std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted") {
+            let _ = run_cmd(dir, "docker", ["pull", "alpine:3.17"])?
+            let _ = run_cmd(dir, "docker", ["compose", "pull"])?
+            let digest = image_digest(dir, "alpine:3.18", "alpine:3.18")?
+            let _ = run_cmd(dir, "docker", ["tag", "alpine:3.17", "alpine:3.18"])?
+            let _ = run_cmd(dir, "docker", ["compose", "up", "-d", "--pull", "never", "--wait"])?
+            let initial = running_image(project, "site")?
+            provide { PublishedTag(digest) } {
+                assert scheduled_stack(root, .Primary, "web", "", raw)?
+                assert running_image(project, "site")? == initial
+                assert scheduled_stack(root, .Primary, "web", root, raw)?
+                let now = running_image(project, "site")?
+                assert now != initial
+                assert !scheduled_stack(root, .Primary, "web", root, raw)?
+                assert running_image(project, "site")? == now
+            }
+            let _ = run_cmd(dir, "docker", ["compose", "down", "--timeout", "1"])?
+        }
+    }
+}

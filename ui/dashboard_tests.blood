@@ -253,3 +253,27 @@ test "permanent observer stays read only across refresh and log queries" {
     assert on(mut s, .Pause, ev, mut cmds)
     assert !notify(mut s, .Timeout(101u32), mut cmds)
 }
+
+test "schedule and progress use the selected stack and never start an update on save" {
+    let s = State.from_init(std.json.encode(sample_overview()))
+    s.overview.live = true
+    s.overview.observe = true
+    let cmds = web.Cmds.new<Msg>()
+    let ev = web.Event { kind: 0u8, value: "" }
+    assert !on(mut s, .Schedule(0u64), ev, mut cmds)
+    s.overview.stacks[0] = StackView { daily: "03:00", editor: "files", zone: "UTC", ..s.overview.stacks[0].clone() }
+    assert on(mut s, .Schedule(0u64), ev, mut cmds)
+    assert s.edit_url.ends_with("/docs")
+    assert current_html(s).contains("<progress")
+    let ready = Edit { phase: "ready", mode: "schedule", daily: "03:00", enabled: true, id: "r" }
+    assert notify(mut s, .FetchOk(s.active_req_id, web.FetchReply { status: 200u32, body: std.json.encode(ready) }), mut cmds)
+    assert on(mut s, .ToggleAuto, ev, mut cmds) && !s.draft.enabled
+    assert on(mut s, .DailyTime, web.Event { kind: 0u8, value: "06:30" }, mut cmds)
+    assert on(mut s, .PreviewEdit, ev, mut cmds)
+    let review = Edit { phase: "review", mode: "schedule", id: "b" }
+    assert notify(mut s, .FetchOk(s.active_req_id, web.FetchReply { status: 200u32, body: std.json.encode(review) }), mut cmds)
+    assert current_html(s).contains("Save schedule")
+    assert s.draft.daily == "06:30" && !s.draft.enabled
+    assert on(mut s, .ApplyEdit, ev, mut cmds)
+    assert current_html(s).contains("Saving the schedule")
+}

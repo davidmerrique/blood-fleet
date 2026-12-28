@@ -1,5 +1,13 @@
 namespace blood_fleet_ui
 
+pub fn valid_time(value: str) -> bool {
+    if value.len() != 5 || value.byte(2) != 58u8 { return false }
+    for i in 0..5u64 {
+        if i != 2 && (value.byte(i) < 48u8 || value.byte(i) > 57u8) { return false }
+    }
+    (std.num.parse_u64(value[0..2]) ?? 24) < 24 && (std.num.parse_u64(value[3..5]) ?? 60) < 60
+}
+
 priv fn available(svc: ServiceView) -> bool {
     !svc.upstream.is_empty() && !svc.running_digest.is_empty() && svc.upstream != svc.running_digest
 }
@@ -48,6 +56,9 @@ priv fn update_controls(s: State, mut v: web.View<Msg>) {
             icon("refresh", mut v)
             v.text(if s.overview.checking { "Checking…" } else { "Check now" })
         }
+    }
+    if s.overview.checking {
+        v.el("progress") { v => v.attr("aria-label", "Checking online registries") }
     }
 }
 

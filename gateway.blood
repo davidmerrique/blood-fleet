@@ -59,6 +59,7 @@ priv fn fleet(p: Paths) -> blood_fleet_ui.OverviewResponse needs { std.sys.Fs, s
             if connection == "Online" && report.mount_ok && age("${p.runtime}/online-$host") < 30 {
                 let policy = edit_policy("${p.keys}/editor-$host") ?? EditPolicy {}
                 row.editor = edit_modes(policy, st.name)
+                if policy.stack != "*" { row.daily = "" }
             }
             view.stacks.push(move row)
         }
@@ -136,7 +137,7 @@ priv fn live_read(p: Paths, host: str, name: str, logs: bool, service: str) -> h
 
 priv fn sign_in_page(setup: bool) -> http.Response {
     let page = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · BloodFleet</title>
-<style>body{color-scheme:light dark;background:light-dark(#f6f7f9,#0f1012);color:light-dark(#18191d,#f4f4f5);display:grid;place-items:center;min-block-size:90dvh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:light-dark(#555965,#bcbcc5);line-height:1.5;text-wrap:pretty}button:focus-visible{outline:2px solid currentColor;outline-offset:4px}</style>
+<style>@view-transition{navigation:auto}::view-transition-group(root){animation-duration:160ms}@media(prefers-reduced-motion:reduce){::view-transition-group(*){animation-duration:0s}}body{color-scheme:light dark;background:light-dark(#f6f7f9,#0f1012);color:light-dark(#18191d,#f4f4f5);display:grid;place-items:center;min-block-size:90dvh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:light-dark(#555965,#bcbcc5);line-height:1.5;text-wrap:pretty}button:focus-visible{outline:2px solid currentColor;outline-offset:4px}</style>
 <main><h1>BloodFleet</h1><button data-mode="login" data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on the gateway." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Owner access</p></main><script type="module" src="/login.js"></script></html>
 "#
     let html = if setup {

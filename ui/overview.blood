@@ -304,10 +304,20 @@ priv fn draw_row(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
                     v.text(count_label(count, "update"))
                 }
             } else { v.span { v => v.class("services"); v.text(count_label(st.services.len(), "service")) } }
-            v.span { v =>
-                v.class(if st.auto_update { "auto" } else { "manual" })
-                icon(if st.auto_update { "auto" } else { "manual" }, mut v)
-                v.text(if st.auto_update { "Auto" } else { "Manual" })
+            let policy = if st.auto_update { "Auto" } else { "Manual" }
+            let symbol = if st.auto_update { "auto" } else { "manual" }
+            if s.overview.live && !st.daily.is_empty() && can_pull(st) {
+                v.button { v =>
+                    v.class("policy $symbol")
+                    v.attr("commandfor", "output"); v.attr("command", "show-modal")
+                    v.attr("aria-label", "$policy · Schedule for ${st.host} / ${st.name}")
+                    v.title_attr("Change auto-update settings · ${st.daily} ${st.zone}")
+                    v.on_click(.Schedule(idx))
+                    icon(symbol, mut v)
+                    v.text(policy)
+                }
+            } else {
+                v.span { v => v.class(symbol); icon(symbol, mut v); v.text(policy) }
             }
             v.div { v =>
                 v.class("quick")
@@ -354,6 +364,14 @@ priv fn draw_details(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("detail")
         draw_issues(s, st, mut v)
+        if !st.daily.is_empty() {
+            v.div { v =>
+                v.class("schedule-summary")
+                v.span { v => v.text("Host schedule · ${st.daily} ${st.zone} daily") }
+                if can_pull(st) { action("Auto-update", "", .Schedule(idx), st.name, mut v) }
+                v.small { v => v.attr("role", "status"); v.text(st.automatic_status) }
+            }
+        }
         for j in 0..st.services.len() {
             let svc = st.services[j]
             v.div { v =>

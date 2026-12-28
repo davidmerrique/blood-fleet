@@ -1,0 +1,114 @@
+namespace blood_fleet
+
+priv struct AutoTarget {
+    service: str,
+    image: str,
+    digest: str = "",
+    container: str = "",
+}
+
+priv fn scheduled_images(files: EditFiles) -> Vec<AutoTarget> needs { std.sys.Process } fails { OpsError } {
+    let rendered = rendered_project(files, files.dir)?
+    let args = compose_args(files, files.dir)
+    args.push("config")
+    args.push("--services")
+    let targets: Vec<AutoTarget> = []
+    for name in run_cmd(files.dir, "docker", args)?.lines() {
+        if !safe_target(name) { fail invalid() }
+        let image = resolved_image(rendered, name)?
+        if image.contains("@sha256:") { continue }
+        if image.is_empty() || image.starts_with("local/") || image.contains("$") || image.contains("@") { fail invalid() }
+        let data = std.json.Cursor.new(std.bytes.of_str(rendered))
+        let build = try { let _ = data.field("services")?.field(name)?.field("build")?; true } catch { std.json.Bad { .. } => false }
+        if build { fail invalid() }
+        targets.push(AutoTarget { service: name.clone(), image })
+    }
+    if targets.is_empty() { fail invalid() }
+    targets
+}
+
+priv fn daily_status(state: str, text: str) needs { std.sys.Fs } fails { OpsError } {
+    if !state.is_empty() { put_text("$state/automatic-result", text)? }
+}
+
+priv fn scheduled_stack(root: str, host: HostTarget, stack: str, state: str, policy: str) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, RepoRead, HostGuard, RegistryCheck, Journal, ComposeExec }
+    fails { OpsError }
+{
+    if !safe_target(stack) || (!(host is .Primary) && stack != "agents" && stack != host.name()) { fail invalid() }
+    let files = read_project(root, host, stack)?
+    let dir = files.dir
+    let rendered = rendered_project(files, dir)?
+    let pending: Vec<AutoTarget> = []
+    for item in scheduled_images(files)? {
+        let container = running_image(files, item.service)?
+        let parts = container.split("|")
+        if parts.len() != 3 || parts[1] != item.image || !manifest_digest(parts[0]) { fail invalid() }
+        let current = image_digest(dir, item.image, parts[0])?
+        if !manifest_digest(current) { fail invalid() }
+        daily_status(state, "Checking $stack / ${item.service}…")?
+        let .Digest { value } = probe_digest_with_backoff(item.image, 4) else { fail invalid() }
+        if !manifest_digest(value) { fail invalid() }
+        if current != value { pending.push(AutoTarget { container, digest: value, ..item.clone() }) }
+    }
+    if pending.is_empty() { return false }
+    if state.is_empty() { return true }
+    let snapshot = ComposeExec.compose_running_digests(dir)?
+    if snapshot.is_empty() { fail invalid() }
+    Journal.record_snapshot(host, stack, snapshot)?
+    let args = compose_args(files, dir)
+    for a in ["up", "-d", "--no-build", "--pull", "never", "--no-deps", "--wait", "--wait-timeout", "180"] { args.push(a.clone()) }
+    for item in pending {
+        daily_status(state, "Downloading $stack / ${item.service}…")?
+        if !(pull_service_with_backoff(dir, item.service, 4) is .Pulled) { fail invalid() }
+        args.push(item.service.clone())
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+    }
+    if read_text("$root/stacks/auto-update.txt")? != policy || !env_matches(files)? ||
+        read_text("$dir/${files.file}")? != files.compose || rendered_project(files, dir)? != rendered { fail invalid() }
+    for item in pending {
+        if running_image(files, item.service)? != item.container || image_digest(dir, item.image, item.image)? != item.digest { fail invalid() }
+    }
+    if host.required_mount() is .Some(mount) {
+        if !HostGuard.is_mounted(mount) { fail invalid() }
+    }
+    daily_status(state, "Waiting for $stack health checks…")?
+    let _ = run_cmd(dir, "docker", args)?
+    for item in pending {
+        let parts = running_image(files, item.service)?.split("|")
+        if parts.len() != 3 || image_digest(dir, item.image, parts[0])? != item.digest { fail invalid() }
+    }
+    true
+}
+
+// Local execution only. No SSH, Git reconciliation or registry credentials in the UI.
+priv fn scheduled(opts: CliOpts) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, RepoRead, HostGuard, RegistryCheck, Journal, ComposeExec }
+    fails { OpsError, std.sys.IoError }
+{
+    let .Some(host) = HostTarget.from_name(run_cmd("", "hostname", ["-s"])?.trim()) else { fail invalid() }
+    let state = if opts.apply { std.sys.Env.var("BLOOD_FLEET_AUTOMATION") ?? "" } else { "" }
+    if opts.apply && (!state.starts_with("/") || opts.repo != "/opt") { fail invalid() }
+    let raw = read_text("${opts.repo}/stacks/auto-update.txt")?
+    let policy = daily_policy(raw)?
+    let updated: Vec<str> = []
+    let failed: Vec<str> = []
+    for stack in policy.stacks {
+        let result: Result<bool, OpsError> = try scheduled_stack(opts.repo, host, stack, state, raw)
+        let outcome = match result {
+            .Ok(false) => "current",
+            .Ok(true) => { updated.push(stack.clone()); if opts.apply { "updated" } else { "would update" } }
+            .Err(_) => { failed.push(stack.clone()); "failed" }
+        }
+        if opts.apply { Journal.record_run(host, stack, outcome, "scheduled")? }
+        std.sys.Stdio.write_out("$stack · $outcome\n")?
+    }
+    let wall = local_wall()?
+    let summary = if !failed.is_empty() { "Failed · ${std.text.join(failed, ", ")}" }
+        else if updated.is_empty() { "All opt-in stacks current" }
+        else if opts.apply { "Updated · ${std.text.join(updated, ", ")}" }
+        else { "Would update · ${std.text.join(updated, ", ")}" }
+    daily_status(state, "${wall[0]} ${wall[1]} · $summary")?
+    std.sys.Stdio.write_out("$summary\n")?
+    if failed.is_empty() { 0 } else { 1 }
+}

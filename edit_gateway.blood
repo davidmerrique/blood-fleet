@@ -36,6 +36,9 @@ priv fn edit_modes(policy: EditPolicy, stack: str) -> str {
 
 priv fn scoped_editor(policy: EditPolicy, stack: str, mode: str) -> EditPolicy fails { OpsError } {
     let modes = edit_modes(policy, stack)
+    if mode == "schedule" && policy.stack == "*" && policy.mode == "files" && !modes.is_empty() {
+        return EditPolicy { stack: stack.clone(), mode: mode.clone(), token: policy.token.clone() }
+    }
     if image_action(mode) && (modes == "files" || modes == "both") {
         return EditPolicy { stack: stack.clone(), mode: mode.clone(), token: policy.token.clone() }
     }
@@ -49,6 +52,7 @@ priv fn edit_at(path: str) -> blood_fleet_ui.Edit needs { std.sys.Fs } {
 }
 
 priv fn edit_allowed(mode: str, edit: blood_fleet_ui.Edit) -> bool {
+    if mode == "schedule" { return edit.compose.is_empty() && edit.env.is_empty() && edit.tag.is_empty() && blood_fleet_ui.valid_time(edit.daily) }
     if mode == "tags" { return edit.compose.is_empty() && edit.env.is_empty() && blood_fleet_ui.valid_tag(edit.tag) }
     mode == "files" && edit.tag.is_empty() && !edit.compose.is_empty()
 }
@@ -70,7 +74,7 @@ priv fn edit_route(p: Paths, host: str, stack: str, post: bool, body: str) -> ht
         if (pending && elapsed >= 30) || elapsed >= 900 {
             return http.Response.json(200, blood_fleet_ui.Edit { phase: "error", detail: "Request expired. Check the stack before retrying." })
         }
-        if pending || running { return http.Response.json(200, blood_fleet_ui.Edit { phase: "running", id: last.id.clone() }) }
+        if pending || running { return http.Response.json(200, blood_fleet_ui.Edit { phase: "running", id: last.id.clone(), progress: last.progress.clone() }) }
         return http.Response.json(200, last)
     }
     let edit = try { std.json.decode<blood_fleet_ui.Edit>(body)? } catch { _ => fail invalid() }
@@ -80,7 +84,7 @@ priv fn edit_route(p: Paths, host: str, stack: str, post: bool, body: str) -> ht
     let report = sample_at(p, host)
     if age("${p.runtime}/online-$host") >= 30 || age("${p.runtime}/sample-$host") > 35 || !report.mount_ok || report.error { fail invalid() }
     let found = false
-    for item in report.stacks { if item.host == host && item.name == stack { found = true } }
+    for item in report.stacks { if item.host == host && item.name == stack && (edit.mode != "schedule" || !item.daily.is_empty()) { found = true } }
     if !found { fail invalid() }
     let mode = if edit.mode.is_empty() { policy.mode.clone() } else { edit.mode.clone() }
     let scope = scoped_editor(policy, stack, mode)?
@@ -103,6 +107,8 @@ priv fn edit_route(p: Paths, host: str, stack: str, post: bool, body: str) -> ht
         next.current = selected.current.clone()
     }
     if edit.phase == "preview" {
+        next.daily = edit.daily.clone()
+        next.enabled = edit.enabled
         next.tag = edit.tag.clone()
         next.compose = edit.compose.clone()
         next.env = edit.env.clone()
@@ -131,6 +137,10 @@ priv fn edit_poll(p: Paths, host: str, token: str, body: str) -> http.Response
             return http.Response.json(200, last)
         }
     } else if last.phase == "running" && last.id == reply.id {
+        if reply.phase == "progress" && last.detail == "apply" && reply.progress.len() <= 160 {
+            put_text(path, std.json.encode(blood_fleet_ui.Edit { progress: reply.progress.clone(), ..last }))?
+            return http.Response.json(200, blood_fleet_ui.Edit {})
+        }
         if !(reply.phase == "error" || (last.detail == "open" && reply.phase == (if image_action(last.mode) { "review" } else { "ready" })) ||
             (last.detail == "preview" && (reply.phase == "review" || reply.phase == "invalid")) ||
             (last.detail == "apply" && reply.phase == "done")) { fail invalid() }

@@ -76,6 +76,7 @@ priv fn apply_edit(p: Paths, policy: EditPolicy, host: HostTarget, files: EditFi
     if read_text("$work/rendered")? != after { fail invalid() }
     let plan = compare_projects(policy, host, files, before, after, tag)?
     validate_draft(files, work, yaml)?
+    edit_progress(p, host, policy.token, id, "Checking and downloading required images…")
     let pull = compose_args(files, work)
     if policy.mode == "tags" {
         for arg in ["pull", "--policy", "always"] { pull.push(arg.clone()) }
@@ -130,6 +131,7 @@ priv fn apply_edit(p: Paths, policy: EditPolicy, host: HostTarget, files: EditFi
         }
     }
     let active = EditFiles { exists: files.exists || created, ..files.clone() }
+    edit_progress(p, host, policy.token, id, "Starting services and waiting for health checks…")
     let up = compose_args(active, dir)
     for arg in ["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "180"] { up.push(arg.clone()) }
     if policy.mode == "tags" {
@@ -150,7 +152,8 @@ priv fn run_edit(p: Paths, policy: EditPolicy, host: HostTarget, root: str, job:
     let mode = if job.mode.is_empty() { policy.mode.clone() } else { job.mode.clone() }
     let scope = scoped_editor(policy, target, mode)?
     let files = read_project(root, host, scope.stack)?
-    if image_action(mode) { return image_job(p, files, host, job)? }
+    if mode == "schedule" { return schedule_job(p, root, host, files, job)? }
+    if image_action(mode) { return image_job(p, files, host, job, scope.token)? }
     let work = p.runtime
     let reply = blood_fleet_ui.Edit { id: job.id.clone() }
     if job.phase == "open" {
@@ -206,8 +209,17 @@ priv fn edit_worker(opts: CliOpts) -> u8
     let policy = edit_policy("${p.keys}/editor")?
     let hostname = run_cmd("", "hostname", ["-s"])?.trim()
     let .Some(host) = HostTarget.from_name(hostname) else { fail invalid() }
+    let automation = !opts.once && policy.stack == "*" && policy.mode == "files" &&
+        std.sys.Env.var("BLOOD_FLEET_AUTOMATION") == .Some(p.state.clone())
+    let next_check = 0i64
     let result = blood_fleet_ui.Edit { phase: "poll" }
     loop {
+        if automation && result.phase == "poll" && seconds() >= next_check {
+            next_check = seconds() + 15
+            try { schedule_tick(p, host, opts.repo)? } catch {
+                OpsError { .. } => put_text("${p.state}/automatic-result", "Schedule unavailable. Check the local policy and service.")?
+            }
+        }
         let response: Option<blood_fleet_ui.Edit> = try { .Some(editor_transport(p, hostname, policy.token, result)?) } catch { OpsError { .. } => .None }
         if response is .Some(job) {
             result = blood_fleet_ui.Edit { phase: "poll" }

@@ -18,6 +18,9 @@ pub enum PendingConfirmKind {
 
 @derive(Copy, Eq, Show)
 pub enum Msg {
+    Schedule(u64)
+    ToggleAuto
+    DailyTime
     ImageAction(u64, u64, bool)
     ImageNotes(u64, u64)
     CheckImages
@@ -64,6 +67,7 @@ pub struct State {
     pub edit_url: str = "",
     pub edit_index: u64 = 0u64,
     pub old_tag: str = "",
+    pub progress: str = "",
     pub host_filter: u8,
     pub query: str = "",
     pub policy: u8 = 0u8,
@@ -188,6 +192,25 @@ priv fn host_name_of_code(code: u8) -> str {
 
 pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match msg {
+        .Schedule(i) => {
+            if s.busy || i >= s.overview.stacks.len() { return false }
+            let st = s.overview.stacks[i]
+            if !s.overview.live || !can_pull(st) || st.daily.is_empty() { return false }
+            s.edit_tags = false
+            s.editing = true
+            s.edit_index = i
+            s.modal_open = true
+            s.modal_title = "Auto-update · ${st.host} / ${st.name}"
+            s.edit_url = "/api/edit/${st.host}/${st.name}"
+            s.draft = Edit { mode: "schedule" }
+            send_edit(mut s, mut cmds, "open")
+            true
+        }
+        .ToggleAuto => {
+            s.draft.enabled = !s.draft.enabled
+            true
+        }
+        .DailyTime => { s.draft.daily = ev.value.clone(); true }
         .CheckImages => {
             if s.busy || !s.overview.live || s.overview.checking { return false }
             s.busy = true

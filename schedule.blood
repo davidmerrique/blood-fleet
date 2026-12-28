@@ -1,0 +1,148 @@
+namespace blood_fleet
+
+priv struct DailyPolicy {
+    time: str = "",
+    skip: str = "",
+    stacks: Vec<str> = [],
+}
+
+priv fn daily_policy(raw: str) -> DailyPolicy fails { OpsError } {
+    let policy = DailyPolicy {}
+    for line in raw.lines() {
+        let entry = line.trim()
+        if entry.starts_with("# BloodFleet daily ") {
+            let parts = entry.split(" ")
+            if !policy.time.is_empty() || parts.len() != 5 || !blood_fleet_ui.valid_time(parts[3]) { fail invalid() }
+            policy.time = parts[3].clone()
+            policy.skip = parts[4].clone()
+        }
+        let name = entry.split("#")[0].trim()
+        if name.is_empty() { continue }
+        if !safe_target(name) || policy.stacks.contains(name) { fail invalid() }
+        policy.stacks.push(name.clone())
+    }
+    if policy.time.is_empty() { fail invalid() }
+    policy
+}
+
+priv fn daily_minutes(value: str) -> u64 {
+    if !blood_fleet_ui.valid_time(value) { return 1440 }
+    (std.num.parse_u64(value[0..2]) ?? 24) * 60 + (std.num.parse_u64(value[3..5]) ?? 60)
+}
+
+priv fn schedule_due(policy: DailyPolicy, today: str, now: str, last: str) -> bool {
+    policy.skip != today && last != today && blood_fleet_ui.valid_time(now) && daily_minutes(now) >= daily_minutes(policy.time)
+}
+
+priv fn daily_text(raw: str, change: blood_fleet_ui.Edit, day: str, now: str) -> str fails { OpsError } {
+    let old = daily_policy(raw)?
+    if !safe_target(change.stack) || !blood_fleet_ui.valid_time(change.daily) || !blood_fleet_ui.valid_time(now) { fail invalid() }
+    let skip = if daily_minutes(now) >= daily_minutes(change.daily) { day.clone() } else { "-" }
+    let next = "# BloodFleet daily ${change.daily} $skip\n"
+    for line in raw.lines() {
+        if line.trim().starts_with("# BloodFleet daily ") { continue }
+        if line.split("#")[0].trim() == change.stack && !change.enabled { continue }
+        next.push("$line\n")
+    }
+    if change.enabled && !old.stacks.contains(change.stack) { next.push("${change.stack}\n") }
+    next
+}
+
+priv fn local_wall() -> Vec<str> needs { std.sys.Process } fails { OpsError } {
+    let wall = run_cmd("", "date", ["+%F %H:%M %Z"])?.trim().split(" ")
+    if wall.len() != 3 || !blood_fleet_ui.valid_time(wall[1]) { fail invalid() }
+    wall
+}
+
+priv fn edit_progress(p: Paths, host: HostTarget, token: str, id: str, detail: str)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    if !is_nonce(token) { return }
+    let _ = editor_transport(p, host.name(), token, blood_fleet_ui.Edit { phase: "progress", id: id.clone(),
+        progress: detail.clone() }) ?? blood_fleet_ui.Edit {}
+}
+
+priv fn schedule_job(p: Paths, root: str, host: HostTarget, files: EditFiles, job: blood_fleet_ui.Edit) -> blood_fleet_ui.Edit
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { OpsError }
+{
+    if std.sys.Env.var("BLOOD_FLEET_AUTOMATION") != .Some(p.state.clone()) || !safe_target(job.stack) ||
+        (!(host is .Primary) && job.stack != "agents" && job.stack != host.name()) { fail invalid() }
+    let path = "$root/stacks/auto-update.txt"
+    let _ = run_cmd("", "test", ["!", "-L", path.clone()])?
+    let raw = read_text(path)?
+    let policy = daily_policy(raw)?
+    let wall = local_wall()?
+    let work = p.runtime
+    let session = "$work/session"
+    let reply = blood_fleet_ui.Edit { mode: "schedule", stack: job.stack.clone(), id: job.id.clone() }
+    if job.phase == "open" {
+        discard_file("$work/approved")
+        put_text("$work/scope", "${job.stack} schedule")?
+        put_text("$work/schedule-base", raw)?
+        put_text(session, job.id)?
+        return blood_fleet_ui.Edit { phase: "ready", enabled: policy.stacks.contains(job.stack), daily: policy.time.clone(), ..reply }
+    }
+    if !is_nonce(job.detail) || age(session) >= 300 || read_text(session)? != job.detail ||
+        read_text("$work/scope")? != "${job.stack} schedule" || read_text("$work/schedule-base")? != raw { fail invalid() }
+    consume(session)?
+    if job.phase == "preview" {
+        if !edit_allowed("schedule", job) { fail invalid() }
+        let enabled = policy.stacks.contains(job.stack)
+        if job.enabled && !enabled {
+            let _ = try { scheduled_images(files)? } catch {
+                OpsError { .. } => {
+                    put_text(session, job.id)?
+                    return blood_fleet_ui.Edit { phase: "invalid", detail: "This project needs a registry image and cannot contain local builds.", ..reply }
+                }
+            }
+        }
+        let action = if job.enabled { "Automatic" } else { "Manual" }
+        let next = daily_policy(daily_text(raw, job, wall[0], wall[1])?)?
+        let detail = "${job.stack} · $action\n${host.name()} · Daily at ${job.daily} ${wall[2]}\n"
+        if !next.stacks.is_empty() { detail.push("Automatic stacks · ${std.text.join(next.stacks, ", ")}") }
+        else { detail.push("All stacks on this host will be manual.") }
+        put_text("$work/schedule-change", std.json.encode(job))?
+        put_text("$work/approved", job.id)?
+        put_text(session, job.id)?
+        return blood_fleet_ui.Edit { phase: "review", detail, ..reply }
+    }
+    if job.phase != "apply" || read_text("$work/approved")? != job.detail { fail invalid() }
+    consume("$work/approved")?
+    let change = edit_at("$work/schedule-change")
+    if change.id != job.detail || change.stack != job.stack || change.mode != "schedule" { fail invalid() }
+    if change.enabled { let _ = scheduled_images(files)? }
+    let text = daily_text(raw, change, wall[0], wall[1])?
+    put_text("${p.state}/policy-before-${job.id}", raw)?
+    replace_edit(path, Replacement { original: raw, next: text.clone() }, job.id)?
+    if read_text(path)? != text { fail invalid() }
+    blood_fleet_ui.Edit { phase: "done", detail: "Schedule saved. No containers were changed. The next host report will show the policy.", ..reply }
+}
+
+// The local worker owns both manual operations and scheduled dispatch. The claim
+// survives restarts and repeated wall-clock hours, including the autumn DST fold.
+priv fn schedule_tick(p: Paths, host: HostTarget, root: str)
+    needs { std.sys.Fs, std.sys.Process } fails { OpsError }
+{
+    let policy = daily_policy(read_text("$root/stacks/auto-update.txt")?)?
+    if policy.stacks.is_empty() && !(host is .Primary) { return }
+    let wall = local_wall()?
+    let claim = "${p.state}/daily-claim"
+    let last = if path_exists(claim) { read_text(claim)? } else { "" }
+    if !schedule_due(policy, wall[0], wall[1], last) { return }
+    let file = "${p.state}/automatic-result"
+    if run_cmd("", "systemctl", ["show", "-p", "ActiveState", "--value", "stacks-update.timer"])?.trim() != "inactive" {
+        put_text(file, "Blocked · another update timer is active")?
+        return
+    }
+    let tmp = "$claim.new"
+    put_text(tmp, wall[0])?
+    try { std.sys.Fs.rename(tmp, claim)? } catch { _ => fail invalid() }
+    put_text(file, "${wall[0]} · Starting automatic updates…")?
+    let _ = try { run_cmd("", "systemctl", ["start", "stacks-update.service"])? } catch {
+        OpsError { .. } => {
+            let status = read_text(file) ?? ""
+            if !status.contains("Failed") { put_text(file, "${wall[0]} · Failed · check the update service log")? }
+            return
+        }
+    }
+}

@@ -425,7 +425,7 @@ pub layer BloodFleetManagerApp(cfg: ManagerConfig): http.App
             ROUTE_UI => handle_ssr_ui(cfg.repo_root, cfg.observe),
             ROUTE_ASSET_DOM_JS => handle_asset(cfg.assets_dir, "blood-dom.min.js", "application/javascript; charset=utf-8"),
             ROUTE_ASSET_WASM => handle_asset(cfg.assets_dir, "blood-fleet-ui.wasm", "application/wasm"),
-            ROUTE_HEALTHZ => http.Response.json(200, blood_fleet_ui.HealthResponse { status: "ok", version: "0.13.0" }),
+            ROUTE_HEALTHZ => http.Response.json(200, blood_fleet_ui.HealthResponse { status: "ok", version: "0.14.0" }),
             ROUTE_OVERVIEW => handle_overview(cfg.repo_root, cfg.observe),
             ROUTE_HOMEPAGE => handle_homepage(cfg.repo_root, cfg.observe),
             ROUTE_LOGS => {

@@ -44,7 +44,7 @@ priv fn validate_service(rendered: str, job: blood_fleet_ui.Edit) fails { OpsErr
     if build { fail invalid() }
 }
 
-priv fn image_job(p: Paths, files: EditFiles, host: HostTarget, job: blood_fleet_ui.Edit) -> blood_fleet_ui.Edit
+priv fn image_job(p: Paths, files: EditFiles, host: HostTarget, job: blood_fleet_ui.Edit, token: str) -> blood_fleet_ui.Edit
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, HostGuard } fails { OpsError }
 {
     let work = p.runtime
@@ -75,6 +75,7 @@ priv fn image_job(p: Paths, files: EditFiles, host: HostTarget, job: blood_fleet
         !same_project(files, work)? || read_text("$work/rendered")? != rendered { fail invalid() }
     consume(approval)?
     let reply = blood_fleet_ui.Edit { id: job.id.clone(), phase: "error" }
+    edit_progress(p, host, token, job.id, "Downloading ${job.service}…")
     let _ = try { run_cmd(dir, "docker", ["pull", "--", job.image.clone()])? } catch {
         OpsError { .. } => return blood_fleet_ui.Edit { detail: "Pull failed. Check registry access. No containers restarted.", ..reply }
     }
@@ -90,6 +91,7 @@ priv fn image_job(p: Paths, files: EditFiles, host: HostTarget, job: blood_fleet
     }
     if !env_matches(files)? || read_text("$dir/${files.file}")? != files.compose ||
         rendered_project(files, dir)? != rendered || running_image(files, job.service)? != container { fail invalid() }
+    edit_progress(p, host, token, job.id, "Starting ${job.service} and waiting for health checks…")
     let up = compose_args(files, dir)
     for arg in ["up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "180", job.service.clone()] {
         up.push(arg.clone())

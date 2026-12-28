@@ -127,6 +127,21 @@ Expand a project and choose **Edit files**. A missing local `.env` is created wi
 
 **Review changes** validates the draft with Compose. Each host handles one draft at a time. Opening a different project invalidates the previous draft. **Apply** checks the original files again, fetches missing images, saves backups and runs Compose. File edits keep existing local images. Use **Pull & update** to refresh a floating tag.
 
+## Automatic updates
+
+Select **Manual** or **Auto** in the Policy column, or expand a stack and choose **Auto-update**. Toggle that stack, set the daily time in the host’s local time zone, then **Review changes** and **Save schedule**. Review lists every affected stack. Changing the time affects all automatic stacks on that host. Saving a past time waits for the next day. The Updates tab shows the last outcome or current stage. Manual pulls and edits show live progress in their dialogs.
+
+![Reviewing a stack's daily schedule with example data](docs/schedule.png)
+
+Automation is off by default. It requires the host-wide file worker and trusted local configuration. For an installation with project directories under `/opt/stacks` and a systemd worker:
+
+1. Back up the existing update list and scheduler. Review and stop any conflicting updater before switching ownership. The worker refuses scheduled dispatch while `stacks-update.timer` is active.
+2. Create `/opt/stacks/auto-update.txt` with the header `# BloodFleet daily 03:00 -` followed by one opted-in project name per line. An empty list keeps projects manual. Protect the file like the Compose directory. The last header field is managed by the worker to prevent an immediate run after an edit.
+3. Install [stacks-update.service](deploy/manage/stacks-update.service) as an on-demand unit. Review existing units with that name before installation. Keep the timer disabled. Set `BLOOD_FLEET_AUTOMATION=/var/lib/blood-fleet-editor` on both the editor and the collector. The editor requires write access to the stack directory. Apply the same external environment directory settings to the update service as to the editor.
+4. Run `blood-fleet scheduled --repo /opt` on the host for a read-only rehearsal. Reload systemd and restart the collector and worker. Check the policy, time and status in the dashboard. To stop dispatch, remove the automation setting from both units and restart them. Check for an active update before restoring any previous scheduler.
+
+The worker checks its local clock even when the gateway is unreachable. It claims each local day before starting the service, so a restarted worker will not retry a failed or interrupted run that day. The service compares digests, saves rollback metadata, pulls changed services sequentially with rate-limit backoff, verifies downloaded digests, runs Compose only for those services and verifies health and running digests. Projects must use registry images with one running container per updated service. Local builds are unsupported and immutable image references are skipped. Check the service log and data backups if a deployment fails. There is no automatic database rollback.
+
 ## Optional operations
 
 - **Management.** The development `manager` and `agent` commands can change containers. Never expose the management API. The coordinator units in `deploy/manage` use a lock, require an enable marker and check for conflicting jobs. Review their schedules, mounts, paths and notification configuration before enabling them.

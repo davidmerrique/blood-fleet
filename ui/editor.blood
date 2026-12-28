@@ -13,11 +13,15 @@ priv fn send_edit(mut s: State, mut cmds: web.Cmds<Msg>, phase: str) {
             payload.current = s.draft.current.clone()
         }
     }
+    if s.draft.mode == "schedule" { payload.mode = "schedule" }
     if phase == "preview" {
+        payload.daily = s.draft.daily.clone()
+        payload.enabled = s.draft.enabled
         payload.tag = s.draft.tag.clone()
         payload.compose = s.draft.compose.clone()
         payload.env = s.draft.env.clone()
     }
+    s.progress = ""
     s.pending_edit = phase.clone()
     s.active_edit_id = ""
     s.busy = true
@@ -43,6 +47,7 @@ priv fn receive_edit(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg
         return
     }
     if edit.phase == "running" {
+        s.progress = edit.progress.clone()
         s.active_edit_id = edit.id.clone()
         cmds.timeout(102u32, 1000u32)
         return
@@ -58,6 +63,41 @@ priv fn receive_edit(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg
     } else { s.draft = edit.clone() }
 }
 
+priv fn draw_schedule(s: State, mut v: web.View<Msg>) {
+    let st = s.overview.stacks[s.edit_index]
+    let edit = s.draft
+    v.button { v =>
+        v.class("auto-switch")
+        v.attr("role", "switch")
+        v.attr("aria-checked", if edit.enabled { "true" } else { "false" })
+        v.on_click(.ToggleAuto)
+        v.strong { v => v.text("Automatically update ${st.name}") }
+        v.span { v => v.attr("aria-hidden", "true") }
+    }
+    v.el("p") { v => v.text(if edit.enabled {
+        "BloodFleet will pull changed images and restart affected services after checking the registry."
+    } else { "BloodFleet will still check this stack for updates. You decide when to apply them." }) }
+    v.el("label") { v => v.attr("for", "daily-time"); v.text("Daily time on ${st.host} · ${st.zone}") }
+    v.input { v =>
+        v.id("daily-time")
+        v.attr("type", "time")
+        v.attr("required", "")
+        v.value_prop(edit.daily)
+        v.on_input(.DailyTime)
+    }
+    v.small { v => v.text("This time applies to every automatic stack on ${st.host}. Other hosts keep their schedules.") }
+    if !edit.detail.is_empty() { v.small { v => v.class("caution"); v.text(edit.detail) } }
+    v.div { v =>
+        v.class("buttons")
+        v.button { v =>
+            v.class("btn primary")
+            v.disabled(!valid_time(edit.daily) || (edit.enabled == st.auto_update && edit.daily == st.daily))
+            v.on_click(.PreviewEdit)
+            v.text("Review changes")
+        }
+    }
+}
+
 priv fn draw_editor(s: State, mut v: web.View<Msg>) {
     let tags = s.edit_tags
     let edit = s.draft
@@ -65,7 +105,25 @@ priv fn draw_editor(s: State, mut v: web.View<Msg>) {
         v.class("body editor")
         if !s.pending_edit.is_empty() {
             v.attr("role", "status")
-            v.text(if s.pending_edit == "open" { "Reading the project…" } else if s.pending_edit == "preview" { "Checking the Compose configuration…" } else if edit.mode == "pull" { "Downloading and verifying the image…" } else { "Pulling images and waiting for healthy services…" })
+            let message = if !s.progress.is_empty() { s.progress.clone() } else if edit.mode == "schedule" {
+                if s.pending_edit == "apply" { "Saving the schedule…" } else { "Checking the local policy…" }
+            } else if s.pending_edit == "open" { "Reading the project…" } else if s.pending_edit == "preview" {
+                "Checking the Compose configuration…"
+            } else { "Waiting for the host…" }
+            v.strong { v => v.text(message) }
+            v.el("progress") { v => v.attr("aria-label", message) }
+            if s.pending_edit == "apply" { v.small { v => v.text("Closing this window won’t cancel the operation.") } }
+        } else if edit.mode == "schedule" && edit.phase == "ready" {
+            draw_schedule(s, mut v)
+        } else if edit.mode == "schedule" && edit.phase == "review" {
+            v.strong { v => v.text("Review automatic updates") }
+            v.pre { v => v.text(edit.detail) }
+            v.el("p") { v => v.text("Saving changes the schedule only. Updates may restart affected services at the next run.") }
+            v.div { v =>
+                v.class("buttons")
+                v.button { v => v.class("btn"); v.text("Back"); v.on_click(.ReviseEdit) }
+                v.button { v => v.class("btn primary"); v.text("Save schedule"); v.on_click(.ApplyEdit) }
+            }
         } else if edit.phase == "ready" {
             if tags {
                 v.strong { v => v.text("Current tag · ${s.old_tag}") }
@@ -136,7 +194,7 @@ priv fn draw_editor(s: State, mut v: web.View<Msg>) {
                 v.button { v => v.class("btn primary"); v.text("Apply"); v.on_click(.ApplyEdit) }
             }
         } else {
-            v.strong { v => v.text(if edit.phase == "done" && edit.mode == "pull" { "Pull complete" } else if edit.phase == "done" { "Update complete" } else { "Update not confirmed" }) }
+            v.strong { v => v.text(if edit.phase == "done" && edit.mode == "schedule" { "Schedule saved" } else if edit.phase == "done" && edit.mode == "pull" { "Pull complete" } else if edit.phase == "done" { "Update complete" } else { "Update not confirmed" }) }
             v.el("p") { v => v.text(edit.detail) }
         }
     }

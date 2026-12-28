@@ -111,7 +111,7 @@ priv fn audit_service(mut state: Collector, mut svc: blood_fleet_ui.ServiceView,
     let label = if !result.error.is_empty() { result.error.clone() } else if current.is_empty() {
         "No running digest"
     } else if current == result.digest { "Current" } else { "Update available" }
-    let eligibility = if auto { "Eligible · nightly" } else { "Manual · outside nightly list" }
+    let eligibility = if auto { "Auto" } else { "Manual" }
     svc.verdict = "$label · $eligibility"
     svc.checked = "Last success · ${result.checked}"
     svc.comparison = "Running   $current\nUpstream  ${result.digest}"
@@ -180,10 +180,19 @@ priv fn inventory(root: str, h: HostTarget) -> Sample
 }
 
 priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sample
-    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
     fails { OpsError, ComposeError }
 {
     let report = inventory(root, h)?
+    let automation = std.sys.Env.var("BLOOD_FLEET_AUTOMATION") ?? ""
+    let policy = DailyPolicy {}
+    let status = ""
+    let zone = ""
+    if !automation.is_empty() {
+        policy = daily_policy(read_text("$root/stacks/auto-update.txt")?)?
+        zone = local_wall()?[2].clone()
+        status = read_text("$automation/automatic-result") ?? "No automatic run yet"
+    }
     let names: Vec<str> = []
     for st in report.stacks {
         for c in st.containers {
@@ -213,6 +222,7 @@ priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sam
             }
             containers.push(move c)
         }
+        let auto = if automation.is_empty() { st.auto_update } else { policy.stacks.contains(st.name) }
         let services: Vec<blood_fleet_ui.ServiceView> = []
         for declared in st.services {
             let svc = declared.clone()
@@ -224,18 +234,20 @@ priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sam
                 current = matched_digest(c.image, digests.get(f[1]) ?? "")
                 break
             }
-            audit_service(mut state, mut svc, current, st.auto_update)
+            audit_service(mut state, mut svc, current, auto)
             services.push(move svc)
         }
         if state.watch.contains(st.name) {
             report.logs.push(blood_fleet_ui.LogsResponse { queued: false, command_id: 0, host: h.name(),
                 stack: st.name.clone(), logs: tail_lines(containers) })
         }
-        rows.push(blood_fleet_ui.StackView { containers, services, ..st.clone() })
+        rows.push(blood_fleet_ui.StackView { containers, services, auto_update: auto, daily: policy.time.clone(),
+            zone: zone.clone(), automatic_status: status.clone(), ..st.clone() })
     }
     report.refresh = state.refresh.clone()
     report.checking = state.checking
     report.stacks = move rows
-    if h is .Primary { report.nightly = nightly(p, report.stacks) ?? "Nightly journal unavailable" }
+    if !automation.is_empty() { report.nightly = "Daily at ${policy.time} $zone · $status" }
+    else if h is .Primary { report.nightly = nightly(p, report.stacks) ?? "Nightly journal unavailable" }
     report
 }

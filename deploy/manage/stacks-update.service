@@ -1,0 +1,14 @@
+[Unit]
+Description=BloodFleet automatic image updates
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=BLOOD_FLEET_MODE=manage
+Environment=BLOOD_FLEET_AUTOMATION=/var/lib/blood-fleet-editor
+StateDirectory=blood-fleet-editor
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=50min
+ExecStart=/usr/bin/flock -n /run/stacks-update.lock /opt/blood-fleet/current/blood-fleet scheduled --repo /opt --db /var/lib/blood-fleet-editor/updates.db --apply

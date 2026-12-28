@@ -4,7 +4,7 @@ namespace blood_fleet
 pub fn permits(mode: str, verb: str) -> bool {
     match verb {
         "start" | "stop" | "restart" => mode == "operate" || mode == "manage",
-        "sync" | "update" | "rollback" | "manager" | "agent" | "coordinate" | "arcane" => mode == "manage",
+        "sync" | "update" | "scheduled" | "rollback" | "manager" | "agent" | "coordinate" | "arcane" => mode == "manage",
         _ => false,
     }
 }

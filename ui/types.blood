@@ -83,6 +83,9 @@ pub struct ServiceView {
 @derive(Eq, Show, std.Json)
 pub struct StackView {
     pub editor: str = "",
+    pub daily: str = "",
+    pub zone: str = "",
+    pub automatic_status: str = "",
     pub host: str,
     pub name: str,
     pub compose_file: str,

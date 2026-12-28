@@ -220,7 +220,19 @@ priv fn draw_updates(s: State, mut v: web.View<Msg>) {
     v.section { v =>
         v.class("history")
         v.h1 { v => v.text("Updates") }
-        v.el("p") { v => v.text(s.overview.nightly) }
+        let seen: Vec<str> = []
+        for st in s.overview.stacks {
+            if seen.contains(st.host) || st.daily.is_empty() { continue }
+            seen.push(st.host.clone())
+            v.div { v =>
+                v.class("host-run")
+                v.strong { v => v.text(st.host) }
+                v.span { v => v.text("Daily · ${st.daily} ${st.zone}") }
+                v.span { v => v.attr("role", "status"); v.text(st.automatic_status) }
+                if st.automatic_status.ends_with("…") { v.el("progress") { v => v.attr("aria-label", st.automatic_status) } }
+            }
+        }
+        if seen.is_empty() { v.el("p") { v => v.text(s.overview.nightly) } }
         update_controls(s, mut v)
         let visible = false
         for i in 0..s.overview.stacks.len() {
