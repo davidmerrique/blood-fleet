@@ -118,12 +118,17 @@ priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
     http.Response.error_json(404, "unknown", "Unknown stack")
 }
 
-priv fn sign_in_page() -> http.Response {
+priv fn sign_in_page(setup: bool) -> http.Response {
     let page = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · BloodFleet</title>
 <style>body{color-scheme:dark;background:#0f1012;color:#f4f4f5;display:grid;place-items:center;min-height:90vh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:#bcbcc5;line-height:1.5}</style>
-<main><h1>BloodFleet</h1><button data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on Primary." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Read only</p></main><script src="/login.js"></script></html>
+<main><h1>BloodFleet</h1><button data-mode="login" data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on the gateway." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Read only</p></main><script src="/login.js"></script></html>
 "#
-    http.Response.ok(page).with_content_type("text/html; charset=utf-8")
+    let html = if setup {
+        page.replace("Sign in ·", "Set up ·").replace("data-mode=\"login\"", "data-mode=\"setup\"")
+            .replace("Sign in with a passkey", "Register your passkey")
+            .replace("Private dashboard · Read only", "Register the first passkey to claim this dashboard. Only one owner can sign in.")
+    } else { page }
+    http.Response.ok(html).with_content_type("text/html; charset=utf-8")
 }
 
 priv fn serve_request(p: Paths, req: http.Request) -> http.Response
@@ -152,7 +157,7 @@ priv fn serve_request(p: Paths, req: http.Request) -> http.Response
     if id == 5 { return handle_asset(p.assets, "login.js", "application/javascript") }
     if id == 12 || id == 13 { fail invalid() }
     if !authenticated(p, req.header("Cookie") ?? "") {
-        if id == 6 { return sign_in_page() }
+        if id == 6 { return sign_in_page(setup_open(p)) }
         return http.Response.error_json(401, "login", "Sign in again")
     }
     match id {

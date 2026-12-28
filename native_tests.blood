@@ -203,3 +203,34 @@ test "reports require the credential and sample identity of the addressed collec
         assert path_exists("$root/sample-worker-a")
     }
 }
+
+test "only the first completed setup can claim a new gateway" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-owner-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("private")?
+        let p = Paths { state: root.clone(), runtime: root.clone(), keys: root.clone(), assets: root.clone(), authority: RP }
+        assert !setup_open(p)
+        std.sys.Fs.make_dir_all(root)?
+        assert setup_open(p)
+        let request = r#"{"mode":"setup"}"#
+        let _ = begin_auth(p, request)?
+        let first = Owner { id: "first", pubkey: "test", count: 0, epoch: RP_DIGEST }
+        put_text("$root/owner.invite", RP_DIGEST)?
+        save_owner(p, "empty", first, "one")?
+        assert !setup_open(p) && !path_exists("$root/owner.invite")
+        let allowed = try { let _ = begin_auth(p, request)?; true } catch { OpsError { .. } => false }
+        assert !allowed
+        let second = Owner { id: "other", pubkey: "test", count: 0, epoch: nonce()? }
+        let stale = try { save_owner(p, "empty", second, "two")?; true } catch { OpsError { .. } => false, _ => ? }
+        assert !stale && owner(p)?.id == "first"
+        save_owner(p, RP_DIGEST, second, "three")?
+        let old = try { save_owner(p, RP_DIGEST, first, "four")?; true } catch { OpsError { .. } => false, _ => ? }
+        assert !old && owner(p)?.id == "other"
+        put_text("$root/owner.json", "")?
+        assert !setup_open(p)
+        consume("$root/owner.json")?
+        put_text("$root/key.json", "legacy")?
+        assert !setup_open(p)
+    }
+}

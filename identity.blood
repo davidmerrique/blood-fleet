@@ -110,6 +110,41 @@ priv fn owner(p: Paths) -> Owner needs { std.sys.Fs } fails { OpsError } {
     let raw = read_text("${p.state}/owner.json")?
     try { std.json.decode<Owner>(raw)? } catch { _ => fail invalid() }
 }
+// Read failures and legacy or damaged credentials must never reopen setup.
+priv fn setup_open(p: Paths) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(p.state)? } catch { std.sys.IoError { .. } => return false }
+    for entry in entries {
+        if entry.name == "owner.json" || entry.name == "key.json" { return false }
+    }
+    true
+}
+
+priv fn owner_generation(p: Paths) -> str needs { std.sys.Fs } fails { OpsError } {
+    if setup_open(p) { return "empty" }
+    let generation = owner(p)?.epoch
+    if !is_nonce(generation) { fail invalid() }
+    generation
+}
+
+// Bind every ceremony to the owner present when the browser began it.
+priv fn save_owner(p: Paths, generation: str, key: Owner, id: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { OpsError, std.sys.IoError }
+{
+    let tmp = "${p.state}/pending-$id"
+    let dest = "${p.state}/owner.json"
+    defer discard_file(tmp)
+    put_text(tmp, std.json.encode(key))?
+    if owner_generation(p)? != generation { fail invalid() }
+    if generation == "empty" {
+        discard_file("${p.state}/owner.invite")
+        // A hard link publishes the complete record only if the name is still free.
+        let _ = run_cmd("", "ln", [tmp.clone(), dest.clone()])?
+    } else {
+        std.sys.Fs.rename(tmp, dest)?
+    }
+}
+
 priv fn authenticated(p: Paths, cookies: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     for item in cookies.split(";") {
         let fields = item.trim().split("=")
@@ -128,9 +163,12 @@ priv fn begin_auth(p: Paths, body: str) -> http.Response
     fails { OpsError }
 {
     let ticket = json_str_field(body, "ticket") ?? ""
-    let signup = !ticket.is_empty()
+    let setup = json_str_field(body, "mode") == .Some("setup")
+    let generation = owner_generation(p)?
+    let signup = setup || !ticket.is_empty()
+    if (setup && generation != "empty") || (!signup && generation == "empty") { fail invalid() }
     let invite = "${p.state}/owner.invite"
-    if signup && (age(invite) >= 300 || !secret_matches(ticket, read_text(invite)?)) { fail invalid() }
+    if !ticket.is_empty() && (age(invite) >= 300 || !secret_matches(ticket, read_text(invite)?)) { fail invalid() }
     let entries = try { std.sys.Fs.list(p.runtime)? } catch { _ => fail invalid() }
     let count = 0u64
     for e in entries {
@@ -144,8 +182,8 @@ priv fn begin_auth(p: Paths, body: str) -> http.Response
     let id = nonce()?
     let challenge = nonce()?
     let kind = if signup { "webauthn.create" } else { "webauthn.get" }
-    if signup { consume(invite)? }
-    put_text("${p.runtime}/challenge-$id", "$kind $challenge")?
+    if !ticket.is_empty() { consume(invite)? }
+    put_text("${p.runtime}/challenge-$id", "$kind $challenge $generation")?
     let opts = if signup {
         let user = nonce()?
         "{\"rp\":{\"id\":\"${p.authority}\",\"name\":\"BloodFleet\"},\"user\":{\"id\":\"$user\",\"name\":\"Owner\",\"displayName\":\"Owner\"},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}],\"authenticatorSelection\":{\"residentKey\":\"required\",\"userVerification\":\"required\"},\"attestation\":\"none\""
@@ -220,7 +258,7 @@ priv fn finish_auth(p: Paths, body: str) -> http.Response
     if age(path) >= 120 { fail invalid() }
     let pending = read_text(path)?.split(" ")
     consume(path)?
-    if pending.len() != 2 { fail invalid() }
+    if pending.len() != 3 || pending[2] != owner_generation(p)? { fail invalid() }
     let create = pending[0] == "webauthn.create"
     let response = json_str_field(body, "credential") ?? ""
     let rid = un64(json_str_field(response, "rawId") ?? "")?
@@ -242,7 +280,7 @@ priv fn finish_auth(p: Paths, body: str) -> http.Response
         verify_signature("${p.runtime}/$id", saved.pubkey, auth, client, sig)?
         Owner { count, ..saved }
     }
-    put_text("${p.state}/owner.json", std.json.encode(key))?
+    save_owner(p, pending[2], key, id)?
     let sid = nonce()?
     put_text("${p.runtime}/session-$sid", key.epoch)?
     http.Response.ok("{\"ok\":true}").with_content_type("application/json")

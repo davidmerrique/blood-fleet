@@ -83,7 +83,9 @@ ansible-playbook -i "$INVENTORY" deploy/observe/install.yml
 
 For a temporary read-only trial use `deploy/trial.yml` with the same inventory and check mode first. It starts an isolated loopback observer and cleans up its temporary units and files.
 
-On the primary, run `runuser -u blood-fleet -- /opt/blood-fleet/current/blood-fleet enroll` privately. Open the single-use link within five minutes. A successful registration replaces the owner passkey and invalidates existing sessions. Sessions expire after 12 hours. Keep the link, credentials and state out of Git, screenshots and logs.
+**First setup** — Restrict access to the gateway to your own device until you register. Open the HTTPS dashboard and choose **Register your passkey**. Anyone with access to an unclaimed dashboard can become its owner. Once a passkey is saved, setup closes and the page switches to sign-in. Keep the gateway state directory persistent.
+
+**Replacing a passkey** — On the primary, run `runuser -u blood-fleet -- /opt/blood-fleet/current/blood-fleet enroll` privately. Open the single-use link within five minutes. A successful registration replaces the owner passkey and invalidates existing sessions. Sessions expire after 12 hours. Keep the link, credentials and state out of Git, screenshots and logs.
 
 The gateway reports degraded health at `/healthz` when a report is more than 35 seconds old, a required mount is missing or inspection fails. A node appears disconnected after 90 seconds.
 
