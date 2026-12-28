@@ -85,7 +85,10 @@ priv fn regular_member(listing: str) -> bool {
 
 priv fn stage_release(tag: str, work: str, dest: str) needs { std.sys.Process, std.sys.Fs } fails { OpsError } {
     if path_exists(dest) { fail OpsError { op: "stage", detail: "candidate already exists, review before retry" } }
-    let files: Vec<str> = ["dockd", "assets/blood-dom.min.js", "assets/dockd-ui.wasm", "assets/login.js"]
+    let files: Vec<str> = [
+        "dockd", "LICENSE", "THIRD-PARTY-NOTICES.md",
+        "assets/blood-dom.min.js", "assets/dockd-ui.wasm", "assets/login.js",
+    ]
     let _ = run_cmd(work, "install", ["-d", "-m", "755", "release", "release/assets"])?
     for file in files {
         let listing = run_cmd(work, "tar", ["-tvzf", BUNDLE, "--", file.clone()])?

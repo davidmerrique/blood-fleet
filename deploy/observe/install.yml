@@ -83,7 +83,7 @@
             dest: "{{ destination }}/{{ item }}"
             mode: preserve
             backup: true
-          loop: [dockd, assets/, deploy/observe/]
+          loop: [dockd, LICENSE, THIRD-PARTY-NOTICES.md, assets/, deploy/observe/]
         - name: Confirm that the new binary identifies the expected version
           ansible.builtin.shell: test "$({{ destination }}/dockd version)" = "{{ release }}"
           changed_when: false
@@ -112,13 +112,13 @@
             path: /var/tmp
             prefix: dockd-install-
           register: relay
-        - name: Relay only the binary and collector unit
+        - name: Relay the binary, license notices and collector unit
           delegate_to: hypervisor
           ansible.builtin.copy:
             src: "{{ bundle }}/{{ item }}"
             dest: "{{ relay.path }}/{{ item | basename }}"
             mode: "0600"
-          loop: [dockd, deploy/observe/dockd-sample.service]
+          loop: [dockd, LICENSE, THIRD-PARTY-NOTICES.md, deploy/observe/dockd-sample.service]
         - name: Relay the WebAuthn domain for worker reports
           when: not (stage_only | default(false) | bool)
           delegate_to: hypervisor

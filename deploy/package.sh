@@ -17,7 +17,7 @@ cp deploy/manage/*.service deploy/manage/*.timer deploy/manage/*.sh "$stage/depl
 cp deploy/observe/*.service deploy/observe/*.yml "$stage/deploy/observe/"
 sed -n 's/^priv const BUILD_VERSION: str = "\(v[0-9.]*\)".*/\1/p' self_update.blood > "$stage/VERSION"
 test -s "$stage/VERSION"
-cp README.md "$stage/"
-(cd "$stage" && shasum -a 256 VERSION dockd assets/* deploy/*.service deploy/*.yml deploy/observe/* deploy/manage/* deploy/public/* > SHA256SUMS)
-COPYFILE_DISABLE=1 tar czf dist/dockd-linux-x86_64.tar.gz -C "$stage" VERSION dockd assets deploy README.md SHA256SUMS
+cp README.md LICENSE THIRD-PARTY-NOTICES.md "$stage/"
+(cd "$stage" && shasum -a 256 VERSION LICENSE THIRD-PARTY-NOTICES.md dockd assets/* deploy/*.service deploy/*.yml deploy/observe/* deploy/manage/* deploy/public/* > SHA256SUMS)
+COPYFILE_DISABLE=1 tar czf dist/dockd-linux-x86_64.tar.gz -C "$stage" VERSION dockd assets deploy README.md LICENSE THIRD-PARTY-NOTICES.md SHA256SUMS
 (cd dist && shasum -a 256 dockd-linux-x86_64.tar.gz > dockd-linux-x86_64.tar.gz.sha256)

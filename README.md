@@ -94,3 +94,7 @@ The gateway reports degraded health at `/healthz` when a report is more than 35 
 - **Release updates.** Disabled by default. The Linux workflow builds and tests tagged releases. Public releases include a checksum and GitHub attestation. Configure a trusted `owner/repository` in the root-owned `/etc/dockd/update-repository` on each node and verify the initial installation independently. A recent GitHub CLI with attestation support is required. Run `dockd self-update` to check the public channel. Only after reviewing the systemd units, opt in with `sh deploy/public/enable.sh --enable-public-updates` as root from the extracted archive. Failed health checks restore the previous release and quarantine the candidate. Disable with `systemctl disable --now dockd-update.timer`.
 
 Keep private inventory, real hostnames, webhook URLs, registry credentials and user data outside source control. Use example domains and synthetic data in contributions.
+
+## License
+
+dockd is licensed under the [MIT License](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md) for Blood, blood-web and their dependencies.

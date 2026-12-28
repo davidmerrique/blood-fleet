@@ -26,6 +26,9 @@
     pct exec "$id" -- install -d -m 700 /etc/dockd "$dest"
     pct push "$id" dockd "$dest/dockd.new" --perms 0700
     pct exec "$id" -- mv "$dest/dockd.new" "$dest/dockd"
+    for notice in LICENSE THIRD-PARTY-NOTICES.md; do
+      pct push "$id" "$notice" "$dest/$notice" --perms 0644
+    done
     pct push "$id" dockd-sample.service "$dest/dockd-sample.service" --perms 0644
     test "$(pct exec "$id" -- "$dest/dockd" version)" = "{{ release }}"
     if test "{{ stage_only | default(false) | bool | lower }}" = true; then exit 0; fi
