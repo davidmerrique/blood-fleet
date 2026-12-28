@@ -18,6 +18,10 @@ pub enum PendingConfirmKind {
 
 @derive(Copy, Eq, Show)
 pub enum Msg {
+    ImageAction(u64, u64, bool)
+    ImageNotes(u64, u64)
+    CheckImages
+    ToggleAvailable
     EditStack(u64, bool)
     EditTag
     EditCompose
@@ -63,6 +67,7 @@ pub struct State {
     pub host_filter: u8,
     pub query: str = "",
     pub policy: u8 = 0u8,
+    pub available_only: bool = false,
     pub issues_only: bool = false,
     pub expanded: Option<u64> = .None,
     pub activity: bool = false,
@@ -183,6 +188,49 @@ priv fn host_name_of_code(code: u8) -> str {
 
 pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match msg {
+        .CheckImages => {
+            if s.busy || !s.overview.live || s.overview.checking { return false }
+            s.busy = true
+            let id = next_req(mut s, REQ_OVERVIEW)
+            cmds.fetch(id, web.FetchReq.new("POST", "/api/check"))
+            true
+        }
+        .ToggleAvailable => {
+            s.available_only = !s.available_only
+            true
+        }
+        .ImageAction(i, j, update) => {
+            if s.busy || !s.overview.live || i >= s.overview.stacks.len() { return false }
+            let st = s.overview.stacks[i]
+            if !can_pull(st) || j >= st.services.len() { return false }
+            let svc = st.services[j]
+            if !available(svc) { return false }
+            s.edit_tags = false
+            s.editing = true
+            s.edit_index = i
+            s.modal_open = true
+            let title = if update { "Pull & update" } else { "Pull" }
+            s.modal_title = "$title · ${st.host} / ${st.name}"
+            s.edit_url = "/api/edit/${st.host}/${st.name}"
+            s.draft = Edit { mode: if update { "update" } else { "pull" }, service: svc.name.clone(),
+                image: svc.image.clone(), digest: svc.upstream.clone(), current: svc.running_digest.clone() }
+            send_edit(mut s, mut cmds, "open")
+            true
+        }
+        .ImageNotes(i, j) => {
+            if i >= s.overview.stacks.len() { return false }
+            let st = s.overview.stacks[i]
+            if j >= st.services.len() { return false }
+            let svc = st.services[j]
+            s.busy = true
+            s.modal_open = true
+            s.modal_releases = []
+            s.modal_title = "Release notes · ${svc.name}"
+            s.modal_text = "Checking the latest GitHub release…"
+            let id = next_req(mut s, REQ_RELEASES)
+            cmds.fetch(id, web.FetchReq.new("GET", "/api/releases/${st.host}/${st.name}/${svc.name}"))
+            true
+        }
         .EditStack(idx, tags) => {
             if idx >= s.overview.stacks.len() || s.overview.stacks[idx].editor.is_empty() { return false }
             let item = s.overview.stacks[idx]
@@ -254,6 +302,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.host_filter = 0u8
             s.policy = 0u8
             s.query = ""
+            s.available_only = false
             s.issues_only = false
             true
         }
@@ -328,8 +377,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             true
         }
         .CancelConfirm => {
+            // Leave the invoker mounted until the browser dispatches its close command.
             close_dialog(mut s)
-            true
+            cmds.timeout(103u32, 220u32)
+            false
         }
         .ConfirmPending => {
             let idx = s.confirm_stack_idx
@@ -378,6 +429,7 @@ priv fn close_dialog(mut s: State) {
 
 pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
     match ev {
+        .Timeout(103u32) => !s.modal_open,
         .Timeout(102u32) => {
             if !s.editing || s.busy || s.pending_edit.is_empty() { return false }
             s.busy = true
@@ -496,7 +548,7 @@ priv fn handle_fetch_ok(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<
             .Some(rr) => {
                 if rr.releases.is_empty() {
                     s.modal_releases = []
-                    s.modal_text = "No GitHub release metadata available for this stack."
+                    s.modal_text = "No published GitHub release found for this selection."
                 } else {
                     s.modal_releases = move rr.releases
                     s.modal_text = ""
@@ -592,8 +644,7 @@ priv fn host_code_of(host: str) -> u8 {
 pub fn render_page_html(overview_json: str) -> str {
     let head = web.Head.new("BloodFleet · Stacks")
     head.viewport = "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
-    head.theme_color = "#111214"
-    head.color_scheme = "dark"
+    head.color_scheme = "light dark"
     head.inline_css.push(dashboard_css())
 
     let page = web.View.new<u8>()

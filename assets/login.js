@@ -6,11 +6,11 @@ const statusLine = document.querySelector('[role=status]')
 const mode = ticket ? "invite" : button.dataset.mode
 if (ticket) button.textContent = button.dataset.register
 async function post(step, data) {
-  const res = await fetch(button.dataset[step], {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)})
+  const res = await fetch(button.dataset[step], {method:"POST", signal:AbortSignal.timeout(15000), headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)})
   if (!res.ok) throw Error()
   return res.json()
 }
-button.onclick = async () => {
+button.addEventListener("click", async () => {
   button.disabled = true
   try {
     const {id, options} = await post("begin", {ticket, mode})
@@ -25,4 +25,4 @@ button.onclick = async () => {
       : ticket ? statusLine.dataset.registrationError : statusLine.dataset.loginError
     button.disabled = Boolean(ticket)
   }
-}
+})

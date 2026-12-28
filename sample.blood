@@ -1,6 +1,7 @@
 namespace blood_fleet
 
 priv struct Manifest {
+    refresh: str = "",
     next: i64 = 0,
     checked: str = "Never",
     digest: str = "",
@@ -8,6 +9,8 @@ priv struct Manifest {
 }
 
 priv struct Collector {
+    refresh: str = "",
+    checking: bool = false,
     watch: Vec<str> = [],
     trends: Map<str, str>,
     probes: Map<str, Manifest>,
@@ -71,6 +74,8 @@ priv fn matched_digest(image: str, digests: str) -> str {
 priv fn audit_service(mut state: Collector, mut svc: blood_fleet_ui.ServiceView, current: str, auto: bool)
     needs { RegistryCheck, std.sys.Clock }
 {
+    svc.upstream = ""
+    svc.running_digest = ""
     let image = svc.image.clone()
     if image.is_empty() || image.starts_with("local/") || image.contains("@") || image.contains("$") {
         svc.verdict = if image.contains("@") { "Excluded · immutable digest" } else { "Excluded · local or unresolved image" }
@@ -79,12 +84,14 @@ priv fn audit_service(mut state: Collector, mut svc: blood_fleet_ui.ServiceView,
     }
     let now = seconds()
     let result = state.probes.get(image) ?? Manifest {}
-    if now >= result.next && !state.probed && state.watch.is_empty() {
+    let forced = result.refresh != state.refresh
+    if (forced || now >= result.next) && !state.probed && (forced || state.watch.is_empty()) {
+        result.refresh = state.refresh.clone()
         state.probed = true
         result.next = now + 1800
         match probe_digest_with_backoff(image, 1) {
             .Digest { value } => {
-                if value.starts_with("sha256:") && value.len() == 71 && is_nonce(value[7..71]) {
+                if manifest_digest(value) {
                     result.digest = value.clone()
                     result.checked = std.time.format_rfc3339(std.sys.Clock.wall())
                     result.next = now + 3600
@@ -95,6 +102,11 @@ priv fn audit_service(mut state: Collector, mut svc: blood_fleet_ui.ServiceView,
             .Skipped { reason } => result.error = reason.clone(),
         }
         state.probes.insert(image.clone(), result.clone())
+    }
+    if result.refresh != state.refresh { state.checking = true }
+    if result.error.is_empty() {
+        svc.upstream = result.digest.clone()
+        svc.running_digest = current.clone()
     }
     let label = if !result.error.is_empty() { result.error.clone() } else if current.is_empty() {
         "No running digest"
@@ -181,6 +193,7 @@ priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sam
     }
     let (stats, info, digests) = inspect_docker(names)?
     state.probed = false
+    state.checking = false
     let rows: Vec<blood_fleet_ui.StackView> = []
     for st in report.stacks {
         let containers: Vec<blood_fleet_ui.ContainerSummary> = []
@@ -220,6 +233,8 @@ priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sam
         }
         rows.push(blood_fleet_ui.StackView { containers, services, ..st.clone() })
     }
+    report.refresh = state.refresh.clone()
+    report.checking = state.checking
     report.stacks = move rows
     if h is .Primary { report.nightly = nightly(p, report.stacks) ?? "Nightly journal unavailable" }
     report

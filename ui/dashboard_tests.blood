@@ -206,6 +206,36 @@ test "observer exposes samples but no live controls" {
     assert !html.contains("Logs")
 }
 
+test "update filters keep service targets, pull scope and unknown checks distinct" {
+    let s = State.from_init(std.json.encode(sample_overview()))
+    s.overview.live = true
+    s.overview.observe = true
+    let cmds = web.Cmds.new<Msg>()
+    let ev = web.Event { kind: 0u8, value: "" }
+    let st = s.overview.stacks[0].clone()
+    let svc = st.services[0].clone()
+    svc.upstream = "new"
+    assert !available(svc)
+    svc.running_digest = "old"
+    st.services[0] = svc.clone()
+    s.overview.stacks[0] = st.clone()
+    assert current_html(s).contains("Updates available (1)")
+    assert on(mut s, .ToggleAvailable, ev, mut cmds)
+    assert on(mut s, .Updates, ev, mut cmds)
+    let html = current_html(s)
+    assert !html.contains("pgvector") && !html.contains("example/search")
+    assert html.contains("Release notes") && !html.contains("Pull &amp; update · app") && html.contains("popovertarget=") && html.contains("commandfor=")
+    assert !on(mut s, .ImageAction(0u64, 0u64, true), ev, mut cmds)
+    st.editor = "files"
+    s.overview.stacks[0] = st.clone()
+    assert !on(mut s, .ImageAction(0u64, 1u64, true), ev, mut cmds)
+    assert on(mut s, .ImageAction(0u64, 0u64, false), ev, mut cmds)
+    assert s.draft.service == "app" && s.draft.mode == "pull" && s.draft.digest == "new"
+    assert on(mut s, .CloseModal, ev, mut cmds)
+    assert on(mut s, .CheckImages, ev, mut cmds)
+    assert !on(mut s, .CheckImages, ev, mut cmds)
+}
+
 test "permanent observer stays read only across refresh and log queries" {
     let s = State.from_init(std.json.encode(sample_overview()))
     s.overview.live = true

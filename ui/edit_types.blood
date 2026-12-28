@@ -4,6 +4,10 @@ namespace blood_fleet_ui
 pub struct Edit {
     pub stack: str = "",
     pub mode: str = "",
+    pub service: str = "",
+    pub image: str = "",
+    pub digest: str = "",
+    pub current: str = "",
     pub env_label: str = "",
     pub phase: str = "",
     pub id: str = "",

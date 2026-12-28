@@ -1,0 +1,66 @@
+namespace blood_fleet_ui
+
+priv fn available(svc: ServiceView) -> bool {
+    !svc.upstream.is_empty() && !svc.running_digest.is_empty() && svc.upstream != svc.running_digest
+}
+
+priv fn can_pull(st: StackView) -> bool {
+    st.editor == "both" || st.editor == "files"
+}
+
+priv fn update_count(st: StackView) -> u64 {
+    let n = 0u64
+    for svc in st.services { if available(svc) { n += 1u64 } }
+    n
+}
+
+priv fn update_controls(s: State, mut v: web.View<Msg>) {
+    let n = 0u64
+    for st in s.overview.stacks { n += update_count(st) }
+    v.div { v =>
+        v.class("update-controls")
+        v.button { v =>
+            v.class("btn")
+            pressed(s.available_only, mut v)
+            v.on_click(.ToggleAvailable)
+            v.text("Updates available ($n)")
+            if s.available_only { icon("close", mut v) }
+        }
+        v.button { v =>
+            v.class("hint")
+            v.attr("aria-label", "How image updates work")
+            v.attr("popovertarget", "update-help")
+            v.text("?")
+        }
+        v.el("aside") { v =>
+            v.id("update-help")
+            v.attr("popover", "auto")
+            v.strong { v => v.text("How image updates work") }
+            v.el("p") { v => v.text("A tag like latest can point to a different image. Check now compares the running image with the registry on each online host.") }
+            v.el("p") { v => v.text("Pull downloads the image. The update stays listed until the running service uses it.") }
+            v.el("p") { v => v.text("Pull & update also runs Compose for the selected service and waits for health checks.") }
+        }
+        v.button { v =>
+            v.class("btn")
+            v.disabled(s.busy || s.overview.checking)
+            v.on_click(.CheckImages)
+            v.title_attr("Check registries across all online hosts")
+            icon("refresh", mut v)
+            v.text(if s.overview.checking { "Checking…" } else { "Check now" })
+        }
+    }
+}
+
+priv fn image_buttons(st: StackView, i: u64, j: u64, mut v: web.View<Msg>) {
+    let svc = st.services[j]
+    v.div { v =>
+        v.class("image-actions")
+        action("Release notes", "", .ImageNotes(i, j), svc.name, mut v)
+        if can_pull(st) {
+            action("Pull", "", .ImageAction(i, j, false), svc.name, mut v)
+            action("Pull & update", "", .ImageAction(i, j, true), svc.name, mut v)
+        } else {
+            v.small { v => v.text("Image actions unavailable on this stack") }
+        }
+    }
+}

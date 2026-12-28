@@ -1,0 +1,105 @@
+namespace blood_fleet
+
+priv fn image_action(mode: str) -> bool {
+    mode == "pull" || mode == "update"
+}
+
+priv fn manifest_digest(value: str) -> bool {
+    value.len() == 71 && value.starts_with("sha256:") && is_nonce(value[7..71])
+}
+
+priv fn eligible_image(report: Sample, stack: str, edit: blood_fleet_ui.Edit) -> bool {
+    if edit.image.contains("@") || !safe_target(edit.service) || !manifest_digest(edit.digest) || !manifest_digest(edit.current) ||
+        edit.digest == edit.current || parse_oci_ref(edit.image).is_none() { return false }
+    for st in report.stacks {
+        if st.name != stack || st.host != report.host { continue }
+        for svc in st.services {
+            if svc.name == edit.service && svc.image == edit.image &&
+                svc.upstream == edit.digest && svc.running_digest == edit.current { return true }
+        }
+    }
+    false
+}
+
+// Bind the review to one live container, the resolved project and the two manifest digests.
+priv fn running_image(files: EditFiles, service: str) -> str needs { std.sys.Process } fails { OpsError } {
+    let ps = compose_args(files, files.dir)
+    for arg in ["ps", "--status", "running", "-q", service.clone()] { ps.push(arg.clone()) }
+    let id = run_cmd(files.dir, "docker", ps)?.trim()
+    if !safe_target(id) { fail invalid() }
+    run_cmd(files.dir, "docker", ["inspect", "--format", "{{.Image}}|{{.Config.Image}}|{{.Id}}", "--", id])?.trim()
+}
+
+priv fn image_digest(dir: str, image: str, reference: str) -> str needs { std.sys.Process } fails { OpsError } {
+    let raw = run_cmd(dir, "docker", ["image", "inspect", "--format", "{{range .RepoDigests}}{{.}} {{end}}", "--", reference.clone()])?
+    matched_digest(image, raw.trim())
+}
+
+priv fn validate_service(rendered: str, job: blood_fleet_ui.Edit) fails { OpsError } {
+    if job.image.contains("@") || !safe_target(job.service) || !manifest_digest(job.digest) || !manifest_digest(job.current) ||
+        job.digest == job.current || parse_oci_ref(job.image).is_none() ||
+        resolved_image(rendered, job.service)? != job.image { fail invalid() }
+    let data = std.json.Cursor.new(std.bytes.of_str(rendered))
+    let build = try { let _ = data.field("services")?.field(job.service)?.field("build")?; true } catch { std.json.Bad { .. } => false }
+    if build { fail invalid() }
+}
+
+priv fn image_job(p: Paths, files: EditFiles, host: HostTarget, job: blood_fleet_ui.Edit) -> blood_fleet_ui.Edit
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, HostGuard } fails { OpsError }
+{
+    let work = p.runtime
+    let dir = files.dir
+    let rendered = rendered_project(files, dir)?
+    validate_service(rendered, job)?
+    let container = running_image(files, job.service)?
+    let fields = container.split("|")
+    if fields.len() != 3 || fields[1] != job.image || !manifest_digest(fields[0]) ||
+        image_digest(dir, job.image, fields[0])? != job.current { fail invalid() }
+    let review = blood_fleet_ui.Edit { stack: job.stack.clone(), mode: job.mode.clone(), service: job.service.clone(),
+        image: job.image.clone(), digest: job.digest.clone(), current: job.current.clone() }
+    let approval = "$work/image-review"
+    if job.phase == "open" {
+        discard_file("$work/session")
+        discard_file(approval)
+        put_text("$work/base-yaml", files.compose)?
+        put_text("$work/base-env", files.env)?
+        put_text("$work/base-file", files.file)?
+        put_text("$work/base-source", env_label(files))?
+        put_text("$work/rendered", rendered)?
+        put_text(approval, "${job.id}\n$container\n${std.json.encode(review)}")?
+        return blood_fleet_ui.Edit { id: job.id.clone(), phase: "review",
+            detail: "${job.service} · ${job.image}\n\nRunning   ${job.current}\nUpstream  ${job.digest}", ..review }
+    }
+    if job.phase != "apply" || !is_nonce(job.detail) || age(approval) >= 300 ||
+        read_text(approval)? != "${job.detail}\n$container\n${std.json.encode(review)}" ||
+        !same_project(files, work)? || read_text("$work/rendered")? != rendered { fail invalid() }
+    consume(approval)?
+    let reply = blood_fleet_ui.Edit { id: job.id.clone(), phase: "error" }
+    let _ = try { run_cmd(dir, "docker", ["pull", "--", job.image.clone()])? } catch {
+        OpsError { .. } => return blood_fleet_ui.Edit { detail: "Pull failed. Check registry access. No containers restarted.", ..reply }
+    }
+    if (image_digest(dir, job.image, job.image) ?? "") != job.digest {
+        return blood_fleet_ui.Edit { detail: "The pulled digest differs from the review. No containers restarted. Check now and review again.", ..reply }
+    }
+    if job.mode == "pull" {
+        return blood_fleet_ui.Edit { phase: "done", detail: "Image downloaded. The running container is unchanged. Choose Pull & update to deploy it.", ..reply }
+    }
+    if job.mode != "update" { fail invalid() }
+    if host.required_mount() is .Some(mount) {
+        if !HostGuard.is_mounted(mount) { fail invalid() }
+    }
+    if !env_matches(files)? || read_text("$dir/${files.file}")? != files.compose ||
+        rendered_project(files, dir)? != rendered || running_image(files, job.service)? != container { fail invalid() }
+    let up = compose_args(files, dir)
+    for arg in ["up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "180", job.service.clone()] {
+        up.push(arg.clone())
+    }
+    let _ = try { run_cmd(dir, "docker", up)? } catch {
+        OpsError { .. } => return blood_fleet_ui.Edit { detail: "Compose could not confirm health. Check this service and its logs before retrying.", ..reply }
+    }
+    let active = (running_image(files, job.service) ?? "").split("|")
+    if active.len() != 3 || (image_digest(dir, job.image, active[0]) ?? "") != job.digest {
+        return blood_fleet_ui.Edit { detail: "Could not confirm the running digest. Check the service and its logs.", ..reply }
+    }
+    blood_fleet_ui.Edit { phase: "done", detail: "Compose confirmed the service is running or healthy with the reviewed image.", ..reply }
+}

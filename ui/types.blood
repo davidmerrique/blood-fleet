@@ -73,6 +73,8 @@ pub struct ServiceView {
     pub name: str,
     pub image: str,
     pub policy: str,
+    pub upstream: str = "",
+    pub running_digest: str = "",
     pub verdict: str = "",
     pub comparison: str = "",
     pub checked: str = "",
@@ -102,6 +104,7 @@ pub struct LintItemView {
 @derive(Eq, Show, std.Json)
 pub struct OverviewResponse {
     pub observe: bool = false,
+    pub checking: bool = false,
     pub live: bool = false,
     pub nightly: str = "",
     pub stacks: Vec<StackView>,

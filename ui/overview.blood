@@ -11,6 +11,7 @@ priv fn fold_ascii(value: str) -> str {
 priv fn matches_stack(s: State, st: StackView, query: str) -> bool {
     if s.host_filter != 0u8 && host_code_of(st.host) != s.host_filter { return false }
     if (s.policy == 1u8 && !st.auto_update) || (s.policy == 2u8 && st.auto_update) { return false }
+    if s.available_only && update_count(st) == 0u64 { return false }
     if s.issues_only && stack_lint_count(s.overview.lint, st.host, st.name) == 0u64 { return false }
     if query.is_empty() || fold_ascii(st.name).contains(query) || st.host.contains(query) { return true }
     for svc in st.services {
@@ -117,7 +118,7 @@ priv fn draw_hosts(s: State, mut v: web.View<Msg>) {
                     v.button { v =>
                         v.class("btn sync")
                         v.disabled(s.busy && !s.modal_open)
-                        v.attr("data-bw-dialog-open", "output")
+                        v.attr("commandfor", "output"); v.attr("command", "show-modal")
                         v.on_click(.SyncHost(s.host_filter))
                         icon("sync", mut v)
                         v.text("Preview sync")
@@ -214,6 +215,7 @@ priv fn draw_stacks(s: State, mut v: web.View<Msg>) {
                 v.class("controls")
                 v.div { v =>
                     v.class("search")
+                    v.attr("role", "search")
                     icon("search", mut v)
                     v.input { v =>
                         v.attr("type", "search")
@@ -238,6 +240,7 @@ priv fn draw_stacks(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
+        if s.overview.live { update_controls(s, mut v) }
         v.div { v =>
             v.class("list")
             v.bool_attr("inert", s.busy && !s.modal_open)
@@ -257,7 +260,7 @@ priv fn draw_stacks(s: State, mut v: web.View<Msg>) {
                     v.span { v => v.text("Stack") }
                     v.span { v => v.text("Host") }
                     v.span { v => v.text("Services") }
-                    v.span { v => v.text("Updates") }
+                    v.span { v => v.text("Policy") }
                     v.span { v => v.text(if s.overview.observe { "Containers" } else { "Actions" }) }
                 }
                 for idx in rows {
@@ -292,7 +295,15 @@ priv fn draw_row(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
                 }
             }
             v.span { v => v.class("hostname ${st.host}"); v.text(st.host) }
-            v.span { v => v.class("services"); v.text(count_label(st.services.len(), "service")) }
+            let count = update_count(st)
+            if s.overview.live && count > 0u64 {
+                v.button { v =>
+                    v.class("services available")
+                    v.on_click(.ToggleStack(idx))
+                    v.title_attr("Update available · ${st.name}")
+                    v.text(count_label(count, "update"))
+                }
+            } else { v.span { v => v.class("services"); v.text(count_label(st.services.len(), "service")) } }
             v.span { v =>
                 v.class(if st.auto_update { "auto" } else { "manual" })
                 icon(if st.auto_update { "auto" } else { "manual" }, mut v)
@@ -333,7 +344,7 @@ priv fn action(label: str, symbol: str, msg: Msg, stack: str, mut v: web.View<Ms
         v.attr("aria-label", "$label · $stack")
         v.title_attr(label)
         v.on_click(msg)
-        v.attr("data-bw-dialog-open", "output")
+        v.attr("commandfor", "output"); v.attr("command", "show-modal")
         if !symbol.is_empty() { icon(symbol, mut v) }
         v.span { v => v.text(label) }
     }
@@ -343,13 +354,15 @@ priv fn draw_details(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("detail")
         draw_issues(s, st, mut v)
-        for svc in st.services {
+        for j in 0..st.services.len() {
+            let svc = st.services[j]
             v.div { v =>
                 v.class("service")
                 v.strong { v => v.text(svc.name) }
                 v.code { v => v.text(svc.image) }
                 v.span { v => v.text(svc.policy) }
             }
+            if s.overview.live && available(svc) { image_buttons(st, idx, j, mut v) }
         }
         for c in st.containers {
             v.div { v => v.class("runtime"); v.text("${c.name} · ${c.state} · ${c.status}")

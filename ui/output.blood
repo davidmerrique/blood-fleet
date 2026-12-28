@@ -61,6 +61,7 @@ priv fn draw_dialog(s: State, mut v: web.View<Msg>) {
     // Keep the native dialog mounted. The browser handles focus containment and restoration.
     v.dialog { v =>
         v.id("output")
+        v.attr("closedby", "closerequest")
         v.attr("aria-labelledby", "dialog-title")
         v.on_keydown(.DialogKey)
         let confirming = !(s.confirm_kind is .None) && s.confirm_stack_idx < s.overview.stacks.len()
@@ -75,7 +76,7 @@ priv fn draw_dialog(s: State, mut v: web.View<Msg>) {
             }
             v.button { v =>
                 v.attr("aria-label", "Close")
-                v.attr("data-bw-dialog-close", "output")
+                v.attr("commandfor", "output"); v.attr("command", "close")
                 v.on_click(.CloseModal)
                 icon("close", mut v)
             }
@@ -94,7 +95,7 @@ priv fn draw_dialog(s: State, mut v: web.View<Msg>) {
                     v.class("buttons")
                     v.button { v =>
                         v.class("btn")
-                        v.attr("data-bw-dialog-close", "output")
+                        v.attr("commandfor", "output"); v.attr("command", "close")
                         v.on_click(.CancelConfirm)
                         v.text("Cancel")
                     }
@@ -113,6 +114,9 @@ priv fn draw_dialog(s: State, mut v: web.View<Msg>) {
                     draw_logs(s, mut v)
                 } else if s.modal_releases.is_empty() {
                     v.pre { v => v.text(s.modal_text) }
+                }
+                if !s.modal_releases.is_empty() {
+                    v.el("p") { v => v.text("Latest GitHub release. It may differ from the version in this image.") }
                 }
                 for rel in s.modal_releases {
                     v.div { v =>
@@ -189,6 +193,7 @@ priv fn draw_logs(s: State, mut v: web.View<Msg>) {
         v.class("logbar")
         v.input { v =>
             v.class("search")
+                    v.attr("role", "search")
             v.attr("type", "search")
             v.attr("placeholder", "Search logs")
             v.attr("aria-label", "Search logs")
@@ -216,15 +221,25 @@ priv fn draw_updates(s: State, mut v: web.View<Msg>) {
         v.class("history")
         v.h1 { v => v.text("Updates") }
         v.el("p") { v => v.text(s.overview.nightly) }
+        update_controls(s, mut v)
+        let visible = false
         for i in 0..s.overview.stacks.len() {
             let st = s.overview.stacks[i]
+            if s.available_only && update_count(st) == 0u64 { continue }
+            visible = true
             v.div { v =>
                 v.class("audit")
                 v.strong { v => v.text("${st.host} / ${st.name}") }
-                action("Release notes", "tag", .ViewReleases(i), st.name, mut v)
-                for svc in st.services {
-                    v.small { v => v.text("${svc.name} · ${svc.image}") }
-                    v.em { v => v.text(svc.verdict) }
+                for j in 0..st.services.len() {
+                    let svc = st.services[j]
+                    if s.available_only && !available(svc) { continue }
+                    v.small { v => v.class("image-name"); v.text("${svc.name} · ${svc.image}") }
+                    v.em { v =>
+                        if available(svc) { v.class("changed") }
+                        if svc.verdict.starts_with("Current") { v.class("current") }
+                        v.text(svc.verdict)
+                    }
+                    if available(svc) { image_buttons(st, i, j, mut v) }
                     if !svc.comparison.is_empty() {
                         v.code { v => v.text(svc.comparison) }
                     }
@@ -232,5 +247,6 @@ priv fn draw_updates(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
+        if !visible { v.el("p") { v => v.text("No updates reported. Clear the filter to see pending and failed checks.") } }
     }
 }

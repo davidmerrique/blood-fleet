@@ -26,11 +26,22 @@ Run `./blood-fleet verify` in a second terminal to check the observer's assets, 
 
 ## Dashboard
 
+Use a modern browser with native dialog invoker commands, popovers and CSS scopes. The interface follows your system light or dark appearance.
+
 All screenshots use synthetic data. Select a host, search by stack or image, or expand a row to see individual services. Logs are fetched on demand and can contain sensitive data.
 
 ![Service details and resource history](docs/stack.png)
 
-The Updates tab shows the running and upstream digests, the last successful check and whether a stack is eligible for nightly updates. A pending or failed lookup leaves the result unknown.
+Choose **Updates available** to filter the overview or the Updates tab by changed services. The count compares running and registry digests, even when both images use the same tag. **Check now** asks online collectors to refresh their comparisons one image at a time. **Refresh** reloads the dashboard. Pending or failed lookups remain unknown.
+
+**Release notes** shows the latest GitHub release when a repository is known. The release may differ from the tag’s contents. With a file-enabled worker, expand a stack or use the Updates tab and select a service.
+
+- **Pull** downloads and verifies the image after confirmation. Running containers keep their existing images. The update stays listed until the service runs the new image.
+- **Pull & update** also runs Compose for the selected service without starting dependencies. It waits for health checks and verifies the running digest. Expect a brief interruption. If the tag moved since review, the downloaded image may be cached but BloodFleet stops before running Compose.
+
+Both actions leave project files unchanged. They require one running container for the service, a matching Compose image and a successful comparison. Local builds and digest pins are excluded. Review data backups and upgrade instructions before updating stateful services.
+
+![Filtered overview with an expanded service in light mode](docs/image-actions.png)
 
 ![Image comparison with example registry data](docs/updates.png)
 
@@ -114,7 +125,7 @@ The optional worker supports one named project or every reported project on its 
 
 Expand a project and choose **Edit files**. A missing local `.env` is created with private permissions only when you apply a nonempty draft. To edit an existing external environment file, set `BLOOD_FLEET_ENV_DIR` on the worker to a trusted absolute directory. The matching `<project>.env` must be referenced by the Compose file. Editing stops if both local and external sources exist.
 
-**Review changes** validates the draft with Compose. Each host handles one draft at a time. Opening a different project invalidates the previous draft. **Apply** checks the original files again, fetches missing images, saves backups and runs Compose. File edits keep existing local images. Use a separate image update to refresh floating tags.
+**Review changes** validates the draft with Compose. Each host handles one draft at a time. Opening a different project invalidates the previous draft. **Apply** checks the original files again, fetches missing images, saves backups and runs Compose. File edits keep existing local images. Use **Pull & update** to refresh a floating tag.
 
 ## Optional operations
 

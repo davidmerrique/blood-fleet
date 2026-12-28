@@ -46,14 +46,19 @@ priv fn collector(opts: CliOpts) -> u8
             return if sample.error { 1 } else { 0 }
         }
         try {
-            state.watch = send_sample(p, sample)?.watch
+            let reply = send_sample(p, sample)?
+            state.watch = reply.watch
+            if state.refresh != reply.refresh {
+                state.refresh = reply.refresh.clone()
+                state.checking = true
+            }
         } catch {
             OpsError { op, .. } => {
                 state.watch = []
                 std.sys.Stdio.eprintln("blood-fleet: report failed ($op)")
             }
         }
-        let delay: i64 = if state.watch.is_empty() { 8000000000 } else { 1000000000 }
+        let delay: i64 = if state.watch.is_empty() && !state.checking { 8000000000 } else { 1000000000 }
         std.sys.Clock.sleep(std.time.Duration { ns: delay })
     }
 }

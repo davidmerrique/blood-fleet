@@ -4,6 +4,15 @@ priv const REQ_EDIT: u32 = 6u32
 
 priv fn send_edit(mut s: State, mut cmds: web.Cmds<Msg>, phase: str) {
     let payload = Edit { mode: if s.edit_tags { "tags" } else { "files" }, phase: phase.clone(), id: s.draft.id.clone() }
+    if s.draft.mode == "pull" || s.draft.mode == "update" {
+        payload.mode = s.draft.mode.clone()
+        if phase == "open" {
+            payload.service = s.draft.service.clone()
+            payload.image = s.draft.image.clone()
+            payload.digest = s.draft.digest.clone()
+            payload.current = s.draft.current.clone()
+        }
+    }
     if phase == "preview" {
         payload.tag = s.draft.tag.clone()
         payload.compose = s.draft.compose.clone()
@@ -56,7 +65,7 @@ priv fn draw_editor(s: State, mut v: web.View<Msg>) {
         v.class("body editor")
         if !s.pending_edit.is_empty() {
             v.attr("role", "status")
-            v.text(if s.pending_edit == "open" { "Reading the project…" } else if s.pending_edit == "preview" { "Checking the Compose configuration…" } else { "Pulling images and waiting for healthy services…" })
+            v.text(if s.pending_edit == "open" { "Reading the project…" } else if s.pending_edit == "preview" { "Checking the Compose configuration…" } else if edit.mode == "pull" { "Downloading and verifying the image…" } else { "Pulling images and waiting for healthy services…" })
         } else if edit.phase == "ready" {
             if tags {
                 v.strong { v => v.text("Current tag · ${s.old_tag}") }
@@ -100,6 +109,20 @@ priv fn draw_editor(s: State, mut v: web.View<Msg>) {
                     v.text("Review changes")
                 }
             }
+        } else if edit.phase == "review" && (edit.mode == "pull" || edit.mode == "update") {
+            let update = edit.mode == "update"
+            v.strong { v => v.text(if update { "Update this service?" } else { "Download this image?" }) }
+            v.pre { v => v.text(edit.detail) }
+            v.el("p") { v => v.text(if update {
+                "Pull the image and run Compose for this service only. It may briefly stop. BloodFleet will wait for health checks. Check backups before upgrading."
+            } else {
+                "This changes the local image tag. Running containers stay on their current images until recreated."
+            }) }
+            v.div { v =>
+                v.class("buttons")
+                v.button { v => v.class("btn"); v.text("Cancel"); v.attr("commandfor", "output"); v.attr("command", "close"); v.on_click(.CancelConfirm) }
+                v.button { v => v.class("btn primary"); v.text(if update { "Confirm update" } else { "Confirm pull" }); v.on_click(.ApplyEdit) }
+            }
         } else if edit.phase == "review" {
             v.strong { v => v.text(if tags { "${s.old_tag} → ${edit.tag}" } else { "Review stack changes" }) }
             v.pre { v => v.text(edit.detail) }
@@ -113,7 +136,7 @@ priv fn draw_editor(s: State, mut v: web.View<Msg>) {
                 v.button { v => v.class("btn primary"); v.text("Apply"); v.on_click(.ApplyEdit) }
             }
         } else {
-            v.strong { v => v.text(if edit.phase == "done" { "Update complete" } else { "Update not confirmed" }) }
+            v.strong { v => v.text(if edit.phase == "done" && edit.mode == "pull" { "Pull complete" } else if edit.phase == "done" { "Update complete" } else { "Update not confirmed" }) }
             v.el("p") { v => v.text(edit.detail) }
         }
     }

@@ -36,6 +36,9 @@ priv fn edit_modes(policy: EditPolicy, stack: str) -> str {
 
 priv fn scoped_editor(policy: EditPolicy, stack: str, mode: str) -> EditPolicy fails { OpsError } {
     let modes = edit_modes(policy, stack)
+    if image_action(mode) && (modes == "files" || modes == "both") {
+        return EditPolicy { stack: stack.clone(), mode: mode.clone(), token: policy.token.clone() }
+    }
     if (mode != "files" && mode != "tags") || (modes != mode && modes != "both") { fail invalid() }
     let key = if modes == "both" { policy.key.split(":")[1].clone() } else { policy.key.clone() }
     EditPolicy { stack: stack.clone(), mode: mode.clone(), key, token: policy.token.clone() }
@@ -90,6 +93,15 @@ priv fn edit_route(p: Paths, host: str, stack: str, post: bool, body: str) -> ht
         } else if edit.phase != "apply" || last.phase != "review" { fail invalid() }
     }
     let next = blood_fleet_ui.Edit { stack: stack.clone(), mode, phase: edit.phase.clone(), id: nonce()?, detail: last.id.clone() }
+    if image_action(scope.mode) {
+        if edit.phase != "open" && edit.phase != "apply" { fail invalid() }
+        let selected = if edit.phase == "open" { edit.clone() } else { last.clone() }
+        if !eligible_image(report, stack, selected) { fail invalid() }
+        next.service = selected.service.clone()
+        next.image = selected.image.clone()
+        next.digest = selected.digest.clone()
+        next.current = selected.current.clone()
+    }
     if edit.phase == "preview" {
         next.tag = edit.tag.clone()
         next.compose = edit.compose.clone()
@@ -119,10 +131,10 @@ priv fn edit_poll(p: Paths, host: str, token: str, body: str) -> http.Response
             return http.Response.json(200, last)
         }
     } else if last.phase == "running" && last.id == reply.id {
-        if !(reply.phase == "error" || (last.detail == "open" && reply.phase == "ready") ||
+        if !(reply.phase == "error" || (last.detail == "open" && reply.phase == (if image_action(last.mode) { "review" } else { "ready" })) ||
             (last.detail == "preview" && (reply.phase == "review" || reply.phase == "invalid")) ||
             (last.detail == "apply" && reply.phase == "done")) { fail invalid() }
-        if last.mode == "tags" && (!reply.env.is_empty() || !reply.compose.is_empty()) { fail invalid() }
+        if last.mode != "files" && (!reply.env.is_empty() || !reply.compose.is_empty()) { fail invalid() }
         let saved = blood_fleet_ui.Edit { stack: last.stack.clone(), mode: last.mode.clone(), ..reply }
         put_text(path, std.json.encode(saved))?
     }

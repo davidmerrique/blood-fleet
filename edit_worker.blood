@@ -150,6 +150,7 @@ priv fn run_edit(p: Paths, policy: EditPolicy, host: HostTarget, root: str, job:
     let mode = if job.mode.is_empty() { policy.mode.clone() } else { job.mode.clone() }
     let scope = scoped_editor(policy, target, mode)?
     let files = read_project(root, host, scope.stack)?
+    if image_action(mode) { return image_job(p, files, host, job)? }
     let work = p.runtime
     let reply = blood_fleet_ui.Edit { id: job.id.clone() }
     if job.phase == "open" {

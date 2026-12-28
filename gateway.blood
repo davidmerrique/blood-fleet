@@ -3,6 +3,8 @@ namespace blood_fleet
 // The gateway never runs Docker. Separately credentialed workers handle scoped edits.
 @derive(std.Json)
 priv struct Sample {
+    refresh: str = "",
+    checking: bool = false,
     host: str,
     system: str,
     mount_ok: bool,
@@ -15,6 +17,7 @@ priv struct Sample {
 
 @derive(std.Json)
 priv struct WatchList {
+    refresh: str = "",
     watch: Vec<str>,
 }
 
@@ -35,11 +38,15 @@ priv fn fleet(p: Paths) -> blood_fleet_ui.OverviewResponse needs { std.sys.Fs, s
     let view = blood_fleet_ui.OverviewResponse {
         observe: true, live: true, stacks: [], lint: [], heartbeats: [], recent_runs: [], recent_commands: [],
     }
+    let refresh = read_text("${p.runtime}/refresh") ?? ""
     for h in all_hosts() {
         let host = h.name()
         let report = sample_at(p, host)
         let path = "${p.runtime}/sample-$host"
         let connection = connectivity(age(path), report.error)
+        if connection == "Online" && !refresh.is_empty() && (report.refresh != refresh || report.checking) {
+            view.checking = true
+        }
         let seen = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
         view.heartbeats.push(blood_fleet_ui.AgentHeartbeat {
             host: host.clone(), connection: connection.clone(), system: report.system.clone(), status_json: "", seen_at_ns: seen,
@@ -94,10 +101,10 @@ priv fn report_route(p: Paths, host: str, bearer: str, body: str) -> http.Respon
     }
     report.logs = []
     put_text(path, std.json.encode(report))?
-    http.Response.json(200, WatchList { watch: watched })
+    http.Response.json(200, WatchList { watch: watched, refresh: read_text("${p.runtime}/refresh") ?? "" })
 }
 
-priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
+priv fn live_read(p: Paths, host: str, name: str, logs: bool, service: str) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, ReleaseNotes }
     fails { OpsError }
 {
@@ -116,6 +123,7 @@ priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
         let releases: Vec<blood_fleet_ui.ReleaseInfo> = []
         let seen: Set<str> = Set.new()
         for svc in st.services {
+            if !service.is_empty() && svc.name != service { continue }
             if !svc.image.is_empty() && !seen.contains(svc.image) {
                 seen.insert(svc.image.clone())
                 if ReleaseNotes.latest_release(svc.image) is .Some(info) { releases.push(move info) }
@@ -128,8 +136,8 @@ priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
 
 priv fn sign_in_page(setup: bool) -> http.Response {
     let page = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · BloodFleet</title>
-<style>body{color-scheme:dark;background:#0f1012;color:#f4f4f5;display:grid;place-items:center;min-height:90vh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:#bcbcc5;line-height:1.5}</style>
-<main><h1>BloodFleet</h1><button data-mode="login" data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on the gateway." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Owner access</p></main><script src="/login.js"></script></html>
+<style>body{color-scheme:light dark;background:light-dark(#f6f7f9,#0f1012);color:light-dark(#18191d,#f4f4f5);display:grid;place-items:center;min-block-size:90dvh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:light-dark(#555965,#bcbcc5);line-height:1.5;text-wrap:pretty}button:focus-visible{outline:2px solid currentColor;outline-offset:4px}</style>
+<main><h1>BloodFleet</h1><button data-mode="login" data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on the gateway." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Owner access</p></main><script type="module" src="/login.js"></script></html>
 "#
     let html = if setup {
         page.replace("Sign in ·", "Set up ·").replace("data-mode=\"login\"", "data-mode=\"setup\"")
@@ -171,6 +179,12 @@ priv fn serve_request(p: Paths, req: http.Request) -> http.Response
         if id == 6 { return sign_in_page(setup_open(p)) }
         return http.Response.error_json(401, "login", "Sign in again")
     }
+    if id == 17 {
+        if (req.header("Origin") ?? "") != "https://${p.authority}" { fail invalid() }
+        let path = "${p.runtime}/refresh"
+        if age(path) >= 30 && (!fleet(p).checking || age(path) > 600) { put_text(path, nonce()?)? }
+        return http.Response.json(200, fleet(p))
+    }
     if id == 15 || id == 16 {
         if id == 15 && ((req.header("Origin") ?? "") != "https://${p.authority}" || req.body_bytes().len() > 200000) { fail invalid() }
         return edit_route(p, req.param(0) ?? "", req.param(1) ?? "", id == 15, std.text.from_utf8_slice(req.body_bytes()) ?? "")?
@@ -183,7 +197,7 @@ priv fn serve_request(p: Paths, req: http.Request) -> http.Response
         7 => handle_asset(p.assets, "blood-dom.min.js", "application/javascript"),
         8 => handle_asset(p.assets, "blood-fleet-ui.wasm", "application/wasm"),
         9 => http.Response.json(200, fleet(p)),
-        10 | 11 => live_read(p, req.param(0) ?? "", req.param(1) ?? "", id == 10)?,
+        10 | 11 | 18 => live_read(p, req.param(0) ?? "", req.param(1) ?? "", id == 10, if id == 18 { req.param(2) ?? "" } else { "" })?,
         _ => http.Response.error_json(404, "missing", "Unknown route"),
     }
 }
@@ -192,6 +206,8 @@ priv layer ObserverGateway(p: Paths): http.App
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ReleaseNotes }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/check", 17)?
+        b.add(.Get, "/api/releases/{host}/{stack}/{service}", 18)?
         b.add(.Post, "/editor/{host}", 14)?
         b.add(.Post, "/api/edit/{host}/{stack}", 15)?
         b.add(.Get, "/api/edit/{host}/{stack}", 16)?

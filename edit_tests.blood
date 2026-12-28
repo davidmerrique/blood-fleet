@@ -171,3 +171,115 @@ test "file drafts cannot move between projects and opening never creates an env 
         assert read_text("$root/work/session")? == job.id
     }
 }
+
+priv layer FreshManifest: RegistryCheck {
+    fn probe_manifest_digest(_oci: OciRef) -> DigestProbe { .Digest { value: "sha256:$RP_DIGEST" } }
+}
+
+test "manual checks bypass cached manifests once and failed checks remove actions" {
+    let state = Collector { probes: Map.new(), trends: Map.new(), refresh: "first" }
+    let svc = blood_fleet_ui.ServiceView { name: "app", image: "example/app:latest", policy: "floating" }
+    let current = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    provide { std.sys.Host, FreshManifest } {
+        audit_service(mut state, mut svc, current, false)
+        assert state.probed && svc.upstream == "sha256:$RP_DIGEST" && svc.running_digest == current
+        state.probed = false
+        audit_service(mut state, mut svc, current, false)
+        assert !state.probed
+    }
+    provide { std.sys.Host, RegistryAlwaysRateLimited } {
+        state.refresh = "second"
+        audit_service(mut state, mut svc, current, false)
+        assert state.probed && svc.upstream.is_empty() && svc.running_digest.is_empty()
+    }
+}
+
+test "gateway locks a pull to its reviewed manifest, service and operation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-images-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("private")?
+        std.sys.Fs.make_dir_all(root)?
+        let p = Paths { state: root.clone(), runtime: root.clone(), keys: root.clone(), assets: root.clone(), authority: RP }
+        let host = HostTarget.Primary.name()
+        let target = blood_fleet_ui.Edit { phase: "open", mode: "pull", service: "app", image: "example/docs:latest",
+            digest: "sha256:$RP_DIGEST", current: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        let valid = r#"{"services":{"app":{"image":"example/docs:latest"}}}"#
+        validate_service(valid, target)?
+        for bad in [valid.replace("latest", "stable"), valid.replace("app", "other"), valid.replace("\"image\"", "\"build\":{},\"image\"")] {
+            let accepted = try { validate_service(bad, target)?; true } catch { OpsError { .. } => false }
+            assert !accepted
+        }
+        let sample = empty_sample(host)
+        sample.error = false
+        sample.mount_ok = true
+        sample.stacks.push(blood_fleet_ui.StackView { host: host.clone(), name: "docs", compose_file: "compose.yaml",
+            auto_update: false, containers: [], services: [blood_fleet_ui.ServiceView { name: "app", image: target.image.clone(),
+            policy: "floating", upstream: target.digest.clone(), running_digest: target.current.clone() }] })
+        put_text("$root/sample-$host", std.json.encode(sample))?
+        put_text("$root/editor-$host", "docs APP_TAG tags $RP_DIGEST")?
+        let poll = std.json.encode(blood_fleet_ui.Edit { phase: "poll" })
+        let _ = edit_poll(p, host, RP_DIGEST, poll)?
+        let blocked = try { let _ = edit_route(p, host, "docs", true, std.json.encode(target))?; false } catch { OpsError { .. } => true }
+        assert blocked
+        put_text("$root/editor-$host", "* _ files $RP_DIGEST")?
+        assert !eligible_image(sample, "other", target)
+        assert !eligible_image(sample, "docs", blood_fleet_ui.Edit { service: "db", ..target.clone() })
+        assert !eligible_image(sample, "docs", blood_fleet_ui.Edit { digest: target.current.clone(), ..target.clone() })
+        let _ = edit_route(p, host, "docs", true, std.json.encode(target))?
+        let path = "$root/edit-$host"
+        let job = edit_at(path)
+        let _ = edit_poll(p, host, RP_DIGEST, poll)?
+        let _ = edit_poll(p, host, RP_DIGEST, std.json.encode(blood_fleet_ui.Edit { phase: "review", ..job.clone() }))?
+        let apply = blood_fleet_ui.Edit { phase: "apply", mode: "pull", id: job.id.clone() }
+        let switched = try { let _ = edit_route(p, host, "docs", true, std.json.encode(blood_fleet_ui.Edit { mode: "update", ..apply.clone() }))?; true }
+            catch { OpsError { .. } => false }
+        assert !switched
+        let _ = edit_route(p, host, "docs", true, std.json.encode(apply))?
+        assert edit_at(path).mode == "pull" && edit_at(path).digest == target.digest && edit_at(path).service == "app"
+    }
+}
+
+// Use two versions on a disposable runner to simulate a publisher moving a tag.
+test "hosted same-tag pull preserves the container until the confirmed service update" {
+    provide { std.sys.Host, LiveRepoRead, MountHealthy } {
+        assert !image_action("files") && image_action("update") && image_action("pull")
+        if std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted") {
+            let tmp = std.r#test.TempDir.with_prefix("blood-fleet-moving-tag-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.join("project")?
+            let dir = "$root/stacks/test"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.make_dir_all("$root/work")?
+            let p = Paths { state: root.clone(), runtime: "$root/work", keys: root.clone(), assets: root.clone(), authority: RP }
+            let name = nonce()?
+            let yaml = "name: verify${name[0..12]}\nservices:\n  web:\n    image: alpine:3.20\n    command: [sleep, '300']\n  peer:\n    image: alpine:3.19\n    command: [sleep, '300']\n"
+            put_text("$dir/compose.yaml", yaml)?
+            let policy = EditPolicy { stack: "*", mode: "files", key: "_" }
+            let files = read_project(root, .Primary, "test")?
+            let _ = run_cmd(dir, "docker", ["compose", "pull"])?
+            let current = image_digest(dir, "alpine:3.19", "alpine:3.19")?
+            let digest = image_digest(dir, "alpine:3.20", "alpine:3.20")?
+            let _ = run_cmd(dir, "docker", ["tag", "alpine:3.19", "alpine:3.20"])?
+            let _ = run_cmd(dir, "docker", ["compose", "up", "-d", "--pull", "never", "--wait"])?
+            let original = running_image(files, "web")?
+            let peer = running_image(files, "peer")?
+            for mode in ["mismatch", "pull", "update"] {
+                let job = blood_fleet_ui.Edit { stack: "test", service: "web", image: "alpine:3.20", current: current.clone(),
+                    digest: if mode == "mismatch" { "sha256:$RP_DIGEST" } else { digest.clone() },
+                    mode: if mode == "pull" { "pull" } else { "update" }, phase: "open", id: nonce()? }
+                let review = run_edit(p, policy, .Primary, root, job)?
+                assert review.phase == "review"
+                let apply = blood_fleet_ui.Edit { phase: "apply", detail: review.id.clone(), id: nonce()?, ..job.clone() }
+                let result = run_edit(p, policy, .Primary, root, apply)?
+                if mode == "mismatch" {
+                    assert result.phase == "error" && result.detail.contains("differs")
+                } else { assert result.phase == "done" }
+                assert (running_image(files, "web")? == original) == (mode != "update")
+                assert running_image(files, "peer")? == peer
+                assert read_text("$dir/compose.yaml")? == yaml
+            }
+            let _ = run_cmd(dir, "docker", ["compose", "down", "--timeout", "1"])?
+        }
+    }
+}
