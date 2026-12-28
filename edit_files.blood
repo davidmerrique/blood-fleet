@@ -1,0 +1,166 @@
+namespace blood_fleet
+
+priv const MASK: str = "<unchanged>"
+
+priv fn version_value(env: str, key: str) -> str fails { OpsError } {
+    let value = ""
+    for line in env.split("\n") {
+        if !line.starts_with("$key=") { continue }
+        if !value.is_empty() { fail invalid() }
+        value = line[(key.len() + 1)..line.len()].trim()
+        if !blood_fleet_ui.valid_tag(value) { fail invalid() }
+    }
+    if value.is_empty() { fail invalid() }
+    value
+}
+
+priv fn set_version(env: str, key: str, next: str) -> str fails { OpsError } {
+    let old = version_value(env, key)?
+    if old == next || !blood_fleet_ui.valid_tag(next) { fail invalid() }
+    let rows: Vec<str> = []
+    for line in env.split("\n") {
+        if line.starts_with("$key=") {
+            rows.push(line.replace("=$old", "=$next"))
+        } else { rows.push(line.clone()) }
+    }
+    std.text.join(rows, "\n")
+}
+
+// File editing is privileged. Keep obvious inline credentials off the wire.
+priv fn shareable_yaml(text: str) -> bool {
+    let lower = ""
+    for c in text.chars() {
+        std.text.push_char(mut lower, std.text.Char(if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }))
+    }
+    for line in lower.split("\n") {
+        for word in ["password", "token", "secret", "private key", "api_key", "apikey", "authkey", "credential", "://"] {
+            if line.contains(word) && !line.trim().ends_with("}") { return false }
+        }
+    }
+    true
+}
+
+priv fn env_name(line: str) -> str fails { OpsError } {
+    if !line.contains("=") { fail invalid() }
+    let key = line.split("=")[0].clone()
+    if !safe_target(key) || key.contains(".") || key.contains("-") || key.starts_with("COMPOSE_") || key.starts_with("DOCKER_") { fail invalid() }
+    key
+}
+
+// Only simple one-line assignments are supported. Preserve masked values by key.
+priv fn editor_env(raw: str, original: str, hide: bool) -> str fails { OpsError } {
+    let seen: Set<str> = Set.new()
+    let rows: Vec<str> = []
+    for line in raw.split("\n") {
+        if line.trim().is_empty() { rows.push(line.clone()); continue }
+        if line.trim().starts_with("#") {
+            if hide { rows.push("# $MASK"); continue }
+            if line != "# $MASK" { fail invalid() }
+            let old = original.split("\n")
+            if rows.len() >= old.len() || !old[rows.len()].trim().starts_with("#") { fail invalid() }
+            rows.push(old[rows.len()].clone())
+            continue
+        }
+        let key = env_name(line)?
+        if seen.contains(key) { fail invalid() }
+        seen.insert(key.clone())
+        if hide {
+            rows.push("$key=$MASK")
+        } else if line == "$key=$MASK" {
+            let found = false
+            for prior in original.split("\n") {
+                if prior.starts_with("$key=") { rows.push(prior.clone()); found = true }
+            }
+            if !found { fail invalid() }
+        } else {
+            if line.contains(MASK) { fail invalid() }
+            rows.push(line.clone())
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn changed_lines(before: str, after: str) -> str {
+    if before == after { return "" }
+    let a = before.split("\n")
+    let b = after.split("\n")
+    let count = 0u64
+    for i in 0..a.len() { if i >= b.len() || a[i] != b[i] { count += 1 } }
+    if b.len() > a.len() { count += b.len() - a.len() }
+    if count == 1 { "1 differing line" } else { "$count differing lines" }
+}
+
+priv struct EditFiles {
+    dir: str,
+    file: str,
+    compose: str,
+    env: str,
+}
+
+priv fn read_project(root: str, host: HostTarget, stack: str) -> EditFiles
+    needs { RepoRead, std.sys.Fs, std.sys.Process, HostGuard } fails { OpsError }
+{
+    if host.required_mount() is .Some(mount) {
+        if !HostGuard.is_mounted(mount) { fail invalid() }
+    }
+    let (file, compose, sibling) = RepoRead.read_stack_compose(root, host, stack)?
+    let dir = std.path.join(std.path.join(root, stack_subdir(root, host)), stack)
+    if sibling || !dir.starts_with("/") || compose.len() > 64000 { fail invalid() }
+    let _ = run_cmd(dir, "test", ["!", "-L", dir.clone()])?
+    for item in [file.clone(), ".env"] {
+        let _ = run_cmd(dir, "test", ["!", "-L", item.clone()])?
+        let _ = run_cmd(dir, "test", ["-f", item.clone()])?
+    }
+    for extra in ["compose.yml", "docker-compose.yaml", "compose.override.yaml", "compose.override.yml", "docker-compose.override.yml", "docker-compose.override.yaml"] {
+        if path_exists("$dir/$extra") { fail invalid() }
+    }
+    let env = read_text("$dir/.env")?
+    if env.len() > 32000 { fail invalid() }
+    EditFiles { dir, file, compose, env }
+}
+
+priv fn compose_args(files: EditFiles, work: str) -> Vec<str> {
+    ["compose", "--project-directory", files.dir.clone(), "--env-file", "$work/.env", "-f", "$work/${files.file}"]
+}
+
+priv fn rendered_project(files: EditFiles, work: str) -> str needs { std.sys.Process } fails { OpsError } {
+    let args = compose_args(files, work)
+    for arg in ["config", "--format", "json", "--no-env-resolution"] { args.push(arg.clone()) }
+    run_cmd(files.dir, "docker", args)?
+}
+
+priv fn resolved_image(raw: str, name: str) -> str fails { OpsError } {
+    let data = std.json.Cursor.new(std.bytes.of_str(raw))
+    try { data.field("services")?.field(name)?.field("image")?.as_str()? } catch { _ => fail invalid() }
+}
+
+priv struct ChangePlan {
+    summary: str = "",
+    services: Vec<str> = [],
+}
+
+priv fn compare_projects(policy: EditPolicy, host: HostTarget, files: EditFiles, before: str, after: str, tag: str) -> ChangePlan fails { OpsError } {
+    let flags = StackFlags { auto_update: false, has_sibling_compose: false }
+    let spec = try { parse_compose_stack(host, policy.stack, files.file, files.compose, flags)? } catch { _ => fail invalid() }
+    let plan = ChangePlan {}
+    let normalized = before.clone()
+    for svc in spec.services {
+        if !safe_target(svc.name) { fail invalid() }
+        let old = resolved_image(before, svc.name)?
+        let new = resolved_image(after, svc.name)?
+        if old == new { continue }
+        if policy.mode == "tags" {
+            let current = version_value(files.env, policy.key)?
+            if !svc.image.contains("$${${policy.key}") || svc.has_build || old.contains("@") || new.contains("@") ||
+                image_repo_part(old) != image_repo_part(new) || !blood_fleet_ui.valid_tag(image_tag_part(new)) ||
+                !image_tag_part(old).starts_with(current) || image_tag_part(new) != "$tag${image_tag_part(old)[current.len()..image_tag_part(old).len()]}" {
+                fail invalid()
+            }
+            normalized = normalized.replace("\"$old\"", "\"$new\"")
+        }
+        plan.services.push(svc.name.clone())
+        plan.summary.push("${svc.name}\n$old\n→ $new\n\n")
+    }
+    if policy.mode == "tags" && (plan.services.is_empty() || normalized != after) { fail invalid() }
+    plan
+}

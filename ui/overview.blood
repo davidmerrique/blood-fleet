@@ -104,7 +104,9 @@ priv fn draw_hosts(s: State, mut v: web.View<Msg>) {
         v.div { v =>
             v.class("heading")
             v.h1 { v => v.text("Hosts") }
-            if s.overview.observe { v.span { v => v.class("count"); v.text("Read only") } }
+            let editable = false
+            for item in s.overview.stacks { if !item.editor.is_empty() { editable = true } }
+            if s.overview.observe { v.span { v => v.class("count"); v.text(if editable { "Limited access" } else { "Read only" }) } }
             if s.host_filter != 0u8 {
                 v.button { v =>
                     v.class("quiet")
@@ -362,6 +364,9 @@ priv fn draw_details(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
             if s.overview.live {
                 action("Logs", "logs", .ViewLogs(idx), st.name, mut v)
                 action("Releases", "tag", .ViewReleases(idx), st.name, mut v)
+                if !st.editor.is_empty() {
+                    action(if st.editor == "tags" { "Change tag" } else { "Edit files" }, "", .EditStack(idx), st.name, mut v)
+                }
             }
             if !s.overview.observe {
                 action("Check for updates", "", .CheckUpdate(idx), st.name, mut v)

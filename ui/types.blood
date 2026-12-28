@@ -80,6 +80,7 @@ pub struct ServiceView {
 
 @derive(Eq, Show, std.Json)
 pub struct StackView {
+    pub editor: str = "",
     pub host: str,
     pub name: str,
     pub compose_file: str,

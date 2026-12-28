@@ -1,0 +1,27 @@
+[Unit]
+Description=BloodFleet scoped Compose editor
+After=docker.service network-online.target
+ConditionPathExists=/etc/blood-fleet/editor
+
+[Service]
+Environment=BLOOD_FLEET_MODE=manage
+LoadCredential=editor:/etc/blood-fleet/editor
+RuntimeDirectory=blood-fleet-editor
+RuntimeDirectoryMode=0700
+StateDirectory=blood-fleet-editor
+StateDirectoryMode=0700
+ExecStart=/opt/blood-fleet/current/blood-fleet edit-worker --repo /opt
+Restart=on-failure
+RestartSec=10
+UMask=0077
+ProtectSystem=strict
+# Grant the selected project directory in a local ReadWritePaths drop-in.
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryMax=512M
+TasksMax=120
+
+[Install]
+WantedBy=multi-user.target

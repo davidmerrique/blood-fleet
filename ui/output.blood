@@ -80,7 +80,9 @@ priv fn draw_dialog(s: State, mut v: web.View<Msg>) {
                 icon("close", mut v)
             }
         }
-        if confirming {
+        if s.editing {
+            draw_editor(s, mut v)
+        } else if confirming {
             let target = s.overview.stacks[s.confirm_stack_idx]
             v.div { v =>
                 v.class("body")

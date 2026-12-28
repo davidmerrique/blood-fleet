@@ -1,0 +1,102 @@
+namespace blood_fleet
+
+priv struct EditPolicy {
+    stack: str = "",
+    key: str = "",
+    mode: str = "",
+    token: str = "",
+}
+
+// A host only accepts the locally provisioned project and operation.
+priv fn edit_policy(path: str) -> EditPolicy needs { std.sys.Fs } fails { OpsError } {
+    let fields = read_text(path)?.trim().split(" ")
+    if fields.len() != 4 || !safe_target(fields[0]) || !is_nonce(fields[3]) { fail invalid() }
+    let key = fields[1]
+    if fields[2] == "tags" {
+        if !(key.ends_with("_VERSION") || key.ends_with("_TAG")) || !safe_target(key) ||
+            key.contains(".") || key.contains("-") || key.starts_with("COMPOSE_") || key.starts_with("DOCKER_") { fail invalid() }
+    } else if fields[2] != "files" || key != "_" { fail invalid() }
+    EditPolicy { stack: fields[0].clone(), key: key.clone(), mode: fields[2].clone(), token: fields[3].clone() }
+}
+
+priv fn edit_at(path: str) -> blood_fleet_ui.Edit needs { std.sys.Fs } {
+    std.json.decode<blood_fleet_ui.Edit>(read_text(path) ?? "") ?? blood_fleet_ui.Edit {}
+}
+
+priv fn edit_allowed(mode: str, edit: blood_fleet_ui.Edit) -> bool {
+    if mode == "tags" { return edit.compose.is_empty() && edit.env.is_empty() && blood_fleet_ui.valid_tag(edit.tag) }
+    mode == "files" && edit.tag.is_empty() && !edit.compose.is_empty()
+}
+
+priv fn edit_route(p: Paths, host: str, stack: str, post: bool, body: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { OpsError }
+{
+    if HostTarget.from_name(host).is_none() || !safe_target(stack) { fail invalid() }
+    let policy = edit_policy("${p.keys}/editor-$host")?
+    if policy.stack != stack { fail invalid() }
+    let path = "${p.runtime}/edit-$host"
+    let last = edit_at(path)
+    let elapsed = age(path)
+    let pending = last.phase == "open" || last.phase == "preview" || last.phase == "apply"
+    let running = last.phase == "running"
+    if !post {
+        if (pending && elapsed >= 30) || elapsed >= 900 {
+            return http.Response.json(200, blood_fleet_ui.Edit { phase: "error", detail: "Request expired. Check the stack before retrying." })
+        }
+        if pending || running { return http.Response.json(200, blood_fleet_ui.Edit { phase: "running", id: last.id.clone() }) }
+        return http.Response.json(200, last)
+    }
+    let edit = try { std.json.decode<blood_fleet_ui.Edit>(body)? } catch { _ => fail invalid() }
+    if (running && elapsed < 900) || (pending && elapsed < 30) {
+        return http.Response.error_json(409, "busy", "Another request is in progress")
+    }
+    let report = sample_at(p, host)
+    if age("${p.runtime}/online-$host") >= 30 || age("${p.runtime}/sample-$host") > 35 || !report.mount_ok || report.error { fail invalid() }
+    let found = false
+    for item in report.stacks { if item.host == host && item.name == stack { found = true } }
+    if !found { fail invalid() }
+    if edit.phase != "open" {
+        if !is_nonce(last.id) || last.id != edit.id || elapsed >= 300 { fail invalid() }
+        if edit.phase == "apply" && (!edit.tag.is_empty() || !edit.compose.is_empty() || !edit.env.is_empty()) { fail invalid() }
+        if edit.phase == "preview" {
+            if !(last.phase == "ready" || last.phase == "review" || last.phase == "invalid") || !edit_allowed(policy.mode, edit) { fail invalid() }
+        } else if edit.phase != "apply" || last.phase != "review" { fail invalid() }
+    }
+    let next = blood_fleet_ui.Edit { phase: edit.phase.clone(), id: nonce()?, detail: last.id.clone() }
+    if edit.phase == "preview" {
+        next.tag = edit.tag.clone()
+        next.compose = edit.compose.clone()
+        next.env = edit.env.clone()
+    }
+    put_text(path, std.json.encode(next))?
+    http.Response.json(200, blood_fleet_ui.Edit { phase: "running", id: next.id.clone() })
+}
+
+// Consume before delivery. A worker cannot replay a timed-out apply after restart.
+priv fn edit_poll(p: Paths, host: str, token: str, body: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { OpsError }
+{
+    if HostTarget.from_name(host).is_none() || !is_nonce(token) { fail invalid() }
+    let policy = edit_policy("${p.keys}/editor-$host")?
+    if !secret_matches(policy.token, token) { fail invalid() }
+    let reply = try { std.json.decode<blood_fleet_ui.Edit>(body)? } catch { _ => fail invalid() }
+    let path = "${p.runtime}/edit-$host"
+    let last = edit_at(path)
+    put_text("${p.runtime}/online-$host", "1")?
+    if age(path) >= 900 && path_exists(path) { discard_file(path) }
+    if reply.phase == "poll" {
+        if age(path) < 30 && (last.phase == "open" || last.phase == "preview" || last.phase == "apply") {
+            put_text(path, std.json.encode(blood_fleet_ui.Edit { phase: "running", id: last.id.clone(), detail: last.phase.clone() }))?
+            return http.Response.json(200, last)
+        }
+    } else if last.phase == "running" && last.id == reply.id {
+        if !(reply.phase == "error" || (last.detail == "open" && reply.phase == "ready") ||
+            (last.detail == "preview" && (reply.phase == "review" || reply.phase == "invalid")) ||
+            (last.detail == "apply" && reply.phase == "done")) { fail invalid() }
+        if policy.mode == "tags" && (!reply.env.is_empty() || !reply.compose.is_empty()) { fail invalid() }
+        put_text(path, std.json.encode(reply))?
+    }
+    http.Response.json(200, blood_fleet_ui.Edit {})
+}

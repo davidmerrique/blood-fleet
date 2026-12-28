@@ -1,0 +1,120 @@
+namespace blood_fleet_ui
+
+priv const REQ_EDIT: u32 = 6u32
+
+priv fn send_edit(mut s: State, mut cmds: web.Cmds<Msg>, phase: str) {
+    let payload = Edit { phase: phase.clone(), id: s.draft.id.clone() }
+    if phase == "preview" {
+        payload.tag = s.draft.tag.clone()
+        payload.compose = s.draft.compose.clone()
+        payload.env = s.draft.env.clone()
+    }
+    s.pending_edit = phase.clone()
+    s.active_edit_id = ""
+    s.busy = true
+    let req = web.FetchReq.new("POST", s.edit_url)
+    req.header("Content-Type", "application/json")
+    let id = next_req(mut s, REQ_EDIT)
+    cmds.fetch(id, web.FetchReq { body: std.json.encode(payload), ..req })
+}
+
+priv fn edit_error(mut s: State, detail: str) {
+    s.pending_edit = ""
+    s.draft = Edit { phase: "error", detail: detail.clone() }
+}
+
+priv fn receive_edit(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) {
+    if reply.status != 200u32 {
+        edit_error(mut s, if reply.status == 409u32 { "Another request is in progress." } else { "Request expired or denied. Reopen the editor." })
+        return
+    }
+    let edit = std.json.decode<Edit>(reply.body) ?? Edit { phase: "error", detail: "Invalid editor reply." }
+    if !s.active_edit_id.is_empty() && edit.id != s.active_edit_id {
+        edit_error(mut s, "The request changed or expired. Reopen the editor.")
+        return
+    }
+    if edit.phase == "running" {
+        s.active_edit_id = edit.id.clone()
+        cmds.timeout(102u32, 1000u32)
+        return
+    }
+    s.pending_edit = ""
+    if edit.phase == "ready" {
+        s.old_tag = edit.tag.clone()
+        s.draft = edit.clone()
+    } else if edit.phase == "review" || edit.phase == "invalid" {
+        s.draft.id = edit.id.clone()
+        s.draft.phase = if edit.phase == "review" { "review" } else { "ready" }
+        s.draft.detail = edit.detail.clone()
+    } else { s.draft = edit.clone() }
+}
+
+priv fn draw_editor(s: State, mut v: web.View<Msg>) {
+    let tags = s.overview.stacks[s.edit_index].editor == "tags"
+    let edit = s.draft
+    v.div { v =>
+        v.class("body editor")
+        if !s.pending_edit.is_empty() {
+            v.attr("role", "status")
+            v.text(if s.pending_edit == "open" { "Reading the project…" } else if s.pending_edit == "preview" { "Checking the Compose configuration…" } else { "Pulling images and waiting for healthy services…" })
+        } else if edit.phase == "ready" {
+            if tags {
+                v.strong { v => v.text("Current tag · ${s.old_tag}") }
+                v.el("label") { v => v.attr("for", "new-tag"); v.text("New image tag") }
+                v.div { v =>
+                    v.class("tagline")
+                    v.input { v =>
+                        v.id("new-tag")
+                        v.attr("autocomplete", "off")
+                        v.attr("autocapitalize", "none")
+                        v.attr("spellcheck", "false")
+                        v.attr("maxlength", "128")
+                        v.value_prop(edit.tag)
+                        v.on_input(.EditTag)
+                    }
+                    v.button { v => v.class("btn"); v.text("Use latest"); v.on_click(.EditLatest) }
+                }
+                v.el("p") { v => v.text("Services sharing this version change together. Review each image before applying.") }
+                if !valid_tag(edit.tag) { v.small { v => v.class("caution"); v.text("Enter a tag without a registry, image name or digest.") } }
+                if edit.detail.starts_with("No valid") { v.small { v => v.class("caution"); v.text(edit.detail) } }
+            } else {
+                v.el("label") { v => v.attr("for", "yaml"); v.text(s.overview.stacks[s.edit_index].compose_file) }
+                v.el("textarea") { v =>
+                    v.id("yaml"); v.attr("rows", "11"); v.attr("spellcheck", "false")
+                    v.value_prop(edit.compose); v.on_input(.EditCompose)
+                }
+                v.el("label") { v => v.attr("for", "env"); v.text(".env") }
+                v.small { v => v.text("Keep <unchanged> to preserve a value. Removing a line removes that variable.") }
+                v.el("textarea") { v =>
+                    v.id("env"); v.attr("rows", "5"); v.attr("spellcheck", "false")
+                    v.value_prop(edit.env); v.on_input(.EditEnv)
+                }
+                if !edit.detail.is_empty() { v.small { v => v.class("caution"); v.text(edit.detail) } }
+            }
+            v.div { v =>
+                v.class("buttons")
+                v.button { v =>
+                    v.class("btn primary")
+                    v.disabled(tags && (!valid_tag(edit.tag) || edit.tag == s.old_tag))
+                    v.on_click(.PreviewEdit)
+                    v.text("Review changes")
+                }
+            }
+        } else if edit.phase == "review" {
+            v.strong { v => v.text(if tags { "${s.old_tag} → ${edit.tag}" } else { "Review stack changes" }) }
+            v.pre { v => v.text(edit.detail) }
+            if tags && edit.tag == "latest" { v.el("p") { v => v.class("caution"); v.text("The latest tag can move between releases.") } }
+            v.el("p") { v =>
+                v.text("Apply pulls the images, saves a file backup and recreates affected services. Check release notes and back up your data first. File backups cannot reverse database migrations.")
+            }
+            v.div { v =>
+                v.class("buttons")
+                v.button { v => v.class("btn"); v.text("Back"); v.on_click(.ReviseEdit) }
+                v.button { v => v.class("btn primary"); v.text("Apply"); v.on_click(.ApplyEdit) }
+            }
+        } else {
+            v.strong { v => v.text(if edit.phase == "done" { "Update complete" } else { "Update not confirmed" }) }
+            v.el("p") { v => v.text(edit.detail) }
+        }
+    }
+}

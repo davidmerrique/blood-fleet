@@ -1,6 +1,6 @@
 # BloodFleet
 
-BloodFleet is a Docker Compose stack manager written in [Blood](https://blood-lang.org/). It reads Compose projects from disk, compares running images with registry digests and shows container health, resource use and logs in a read-only dashboard.
+BloodFleet is a Docker Compose stack manager written in [Blood](https://blood-lang.org/). It reads Compose projects from disk, compares running images with registry digests and shows container health, resource use and logs in a dashboard that is read-only by default.
 
 The native executable runs the gateway, outbound collectors and CLI. The dashboard uses [blood-web](https://github.com/anomalyco/blood-web) for server rendering and WebAssembly for interaction. The browser runtime and WebAuthn bridge use JavaScript. Passkey verification uses OpenSSL.
 
@@ -88,6 +88,19 @@ For a temporary read-only trial use `deploy/trial.yml` with the same inventory a
 **Replacing a passkey** — On the primary, run `runuser -u blood-fleet -- /opt/blood-fleet/current/blood-fleet enroll` privately. Open the single-use link within five minutes. A successful registration replaces the owner passkey and invalidates existing sessions. Sessions expire after 12 hours. Keep the link, credentials and state out of Git, screenshots and logs.
 
 The gateway reports degraded health at `/healthz` when a report is more than 35 seconds old, a required mount is missing or inspection fails. A node appears disconnected after 90 seconds.
+
+## Scoped web updates
+
+Expand an enabled stack and choose **Change tag**. Enter a tag or choose **Use latest**, then **Review changes**. Compose resolves the proposed images without pulling or changing running containers. **Apply** is a separate confirmation. It pulls the affected images first, saves the original files under the worker's private state directory and runs Compose with health waiting. A missing tag leaves the files unchanged. If startup fails, inspect the stack before restoring anything. A file backup cannot undo a database migration.
+
+![Review of linked image changes using sample data](docs/tag-review.png)
+
+The optional worker supports one project per host with one Compose file and a regular `.env`. For example, two images using `${APP_VERSION:-stable}` and `${APP_VERSION:-stable}-gpu` can share a plain `APP_VERSION=v3` assignment. Tags must change together and preserve repository names and variant suffixes. Digest pins, build targets, overrides, stale previews and changes to other Compose fields are rejected in tag mode.
+
+1. Register the owner first. Use a dedicated trusted host and a locally managed project outside Git sync. Generate a fresh 32-byte random hex token for this worker. Keep the same root-only policy file on the worker and gateway, separate from all observer credentials. Its single line has four space-separated fields, for example `docs APP_VERSION tags <token>`. Replace the placeholder. Keys must end in `_TAG` or `_VERSION`.
+2. On the worker install the policy at `/etc/blood-fleet/editor` and the optional `deploy/manage/blood-fleet-editor.service`. Its default project path is `/opt/stacks/docs` for that example. In a systemd drop-in grant `ReadWritePaths=/opt/stacks/docs` under `[Service]` for the selected directory only. Verify the required mount, hostname, Compose support and private registry access before starting the unit.
+3. On the gateway load the matching policy with a systemd service drop-in such as `LoadCredential=editor-worker-a:/etc/blood-fleet/editor-worker-a` under `[Service]`. Reload systemd, restart the gateway and start the editor worker. It polls outbound over HTTPS. Stop it and remove the policy on both ends to revoke access. Reviews expire after five minutes. An interrupted update needs a manual status check.
+4. To opt into full file editing instead, use `docs _ files <token>` with a new token on both ends. **Treat file access as Docker host administrator access.** The Compose text is sent to the authenticated browser. Keep secrets out of YAML. The environment editor masks single-line assignments with `<unchanged>`. Keep the placeholder to retain an existing value or replace it to set a new one. Multiline values and Docker control variables are unsupported. File mode pulls and reconciles the project. Synchronize your private source of truth separately.
 
 ## Optional operations
 

@@ -1,7 +1,6 @@
 namespace blood_fleet
 
-// The production app is independent of BloodFleetManagerApp. There is no Docker,
-// command queue or write-capable reconciliation layer in its capabilities.
+// The gateway never runs Docker. Separately credentialed workers handle scoped edits.
 @derive(std.Json)
 priv struct Sample {
     host: str,
@@ -43,10 +42,19 @@ priv fn fleet(p: Paths) -> blood_fleet_ui.OverviewResponse needs { std.sys.Fs, s
         let connection = connectivity(age(path), report.error)
         let seen = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
         view.heartbeats.push(blood_fleet_ui.AgentHeartbeat {
-            host: host.clone(), connection, system: report.system.clone(), status_json: "", seen_at_ns: seen,
+            host: host.clone(), connection: connection.clone(), system: report.system.clone(), status_json: "", seen_at_ns: seen,
         })
         if h is .Primary { view.nightly = report.nightly.clone() }
-        for st in report.stacks { if st.host == host { view.stacks.push(st.clone()) } }
+        for st in report.stacks {
+            if st.host != host { continue }
+            let row = st.clone()
+            row.editor = ""
+            if connection == "Online" && report.mount_ok && age("${p.runtime}/online-$host") < 30 {
+                let policy = edit_policy("${p.keys}/editor-$host") ?? EditPolicy {}
+                if policy.stack == st.name { row.editor = policy.mode.clone() }
+            }
+            view.stacks.push(move row)
+        }
         for f in report.lint { if f.host == host { view.lint.push(f.clone()) } }
     }
     view
@@ -121,7 +129,7 @@ priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
 priv fn sign_in_page(setup: bool) -> http.Response {
     let page = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · BloodFleet</title>
 <style>body{color-scheme:dark;background:#0f1012;color:#f4f4f5;display:grid;place-items:center;min-height:90vh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:#bcbcc5;line-height:1.5}</style>
-<main><h1>BloodFleet</h1><button data-mode="login" data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on the gateway." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Read only</p></main><script src="/login.js"></script></html>
+<main><h1>BloodFleet</h1><button data-mode="login" data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on the gateway." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Owner access</p></main><script src="/login.js"></script></html>
 "#
     let html = if setup {
         page.replace("Sign in ·", "Set up ·").replace("data-mode=\"login\"", "data-mode=\"setup\"")
@@ -154,11 +162,18 @@ priv fn serve_request(p: Paths, req: http.Request) -> http.Response
         if id == 3 { return begin_auth(p, body)? }
         return finish_auth(p, body)?
     }
+    if id == 14 {
+        return edit_poll(p, req.param(0) ?? "", req.bearer() ?? "", std.text.from_utf8_slice(req.body_bytes()) ?? "")?
+    }
     if id == 5 { return handle_asset(p.assets, "login.js", "application/javascript") }
     if id == 12 || id == 13 { fail invalid() }
     if !authenticated(p, req.header("Cookie") ?? "") {
         if id == 6 { return sign_in_page(setup_open(p)) }
         return http.Response.error_json(401, "login", "Sign in again")
+    }
+    if id == 15 || id == 16 {
+        if id == 15 && ((req.header("Origin") ?? "") != "https://${p.authority}" || req.body_bytes().len() > 200000) { fail invalid() }
+        return edit_route(p, req.param(0) ?? "", req.param(1) ?? "", id == 15, std.text.from_utf8_slice(req.body_bytes()) ?? "")?
     }
     match id {
         6 => {
@@ -177,6 +192,9 @@ priv layer ObserverGateway(p: Paths): http.App
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ReleaseNotes }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/editor/{host}", 14)?
+        b.add(.Post, "/api/edit/{host}/{stack}", 15)?
+        b.add(.Get, "/api/edit/{host}/{stack}", 16)?
         b.add(.Get, "/healthz", 1)?
         b.add(.Post, "/report/{host}", 2)?
         b.add(.Post, "/auth/begin", 3)?

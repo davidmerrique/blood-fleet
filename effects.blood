@@ -34,7 +34,7 @@ pub service HostGuard {
     fn is_mounted(mount_path: str) -> bool;
 }
 
-/// The ONLY capability allowed to mutate git state or running containers.
+/// Compose and Git operations for the reconciler. The separately authorized editor uses a scoped worker.
 /// Its live layer exclusively invokes real `git` and `docker compose` via `std.sys.Process`,
 /// making Dockhand-style inspect-and-rebuild bugs structurally impossible.
 pub service ComposeExec {

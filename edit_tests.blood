@@ -1,0 +1,134 @@
+namespace blood_fleet
+
+test "scoped tags preserve suffixes and refuse drift, pins and unrelated changes" {
+    let policy = EditPolicy { mode: "tags", stack: "demo", key: "APP_TAG" }
+    let files = EditFiles { dir: "/example", file: "compose.yaml", env: "APP_TAG=v3\n",
+        compose: "services:\n  app:\n    image: example/web:$${APP_TAG:-stable}\n  jobs:\n    image: example/jobs:$${APP_TAG:-stable}-gpu\n" }
+    let before = r#"{"services":{"app":{"image":"example/web:v3"},"jobs":{"image":"example/jobs:v3-gpu"}}}"#
+    let after = before.replace(":v3", ":v4")
+    let plan = compare_projects(policy, .WorkerA, files, before, after, "v4")?
+    assert plan.services.len() == 2 && plan.summary.contains("example/jobs:v4-gpu")
+    for bad in [before.clone(), after.replace("-gpu", ""), after.replace("example/web:", "other/web:"),
+        after.replace("jobs:v4", "jobs:v4@sha256:abcd"), after.replace("\"app\":{", "\"app\":{\"privileged\":true,")] {
+        let accepted = try { let _ = compare_projects(policy, .WorkerA, files, before, bad, "v4")?; true }
+            catch { OpsError { .. } => false }
+        assert !accepted
+    }
+}
+
+test "tag-only mode cannot accept file content, arbitrary refs or duplicate settings" {
+    assert edit_allowed("tags", blood_fleet_ui.Edit { tag: "latest" })
+    assert !edit_allowed("tags", blood_fleet_ui.Edit { tag: "v4", env: "A=B" })
+    assert !edit_allowed("tags", blood_fleet_ui.Edit { tag: "v4", compose: "services: {}" })
+    for tag in ["", "-f", "v:1", "x/y", "v4@sha256:123", "v4\nX=y", "$(false)", "."] {
+        assert !blood_fleet_ui.valid_tag(tag)
+    }
+    let env = "# keep\nAPP_TAG=v3\nOTHER=v3\n"
+    assert set_version(env, "APP_TAG", "latest")? == "# keep\nAPP_TAG=latest\nOTHER=v3\n"
+    let allowed = try { let _ = set_version("${env}APP_TAG=v3", "APP_TAG", "v4")?; true }
+        catch { OpsError { .. } => false }
+    assert !allowed
+}
+
+test "environment editor preserves masked values by key and rejects ambiguous assignments" {
+    let src = "TOKEN=abc=xyz\nOPTION=old\n"
+    assert !shareable_yaml("PASSWORD: sample")
+    assert shareable_yaml("PASSWORD: $${PASSWORD}")
+    let hidden = editor_env(src, "", true)?
+    assert hidden == "TOKEN=<unchanged>\nOPTION=<unchanged>\n"
+    assert editor_env(hidden.replace("OPTION=<unchanged>", "OPTION=new"), src, false)? == "TOKEN=abc=xyz\nOPTION=new\n"
+    for bad in ["NEW=<unchanged>", "X=a\nX=b", "DOCKER_HOST=bad", "COMPOSE_FILE=other"] {
+        let accepted = try { let _ = editor_env(bad, src, false)?; true } catch { OpsError { .. } => false }
+        assert !accepted
+    }
+}
+
+test "tag gateway requires an active scoped worker, a reviewed token and consumes jobs once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-editor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("private")?
+        std.sys.Fs.make_dir_all(root)?
+        let p = Paths { state: root.clone(), runtime: root.clone(), keys: root.clone(), assets: root.clone(), authority: RP }
+        let host = HostTarget.WorkerA.name()
+        let policy = "$host APP_TAG tags $RP_DIGEST"
+        put_text("$root/editor-$host", policy)?
+        let sample = empty_sample(host)
+        sample.error = false
+        sample.mount_ok = true
+        sample.stacks.push(blood_fleet_ui.StackView { host: host.clone(), name: host.clone(), compose_file: "compose.yaml", auto_update: false, services: [], containers: [] })
+        put_text("$root/sample-$host", std.json.encode(sample))?
+        let poll = std.json.encode(blood_fleet_ui.Edit { phase: "poll" })
+        let _ = edit_poll(p, host, RP_DIGEST, poll)?
+        let path = "$root/edit-$host"
+        let _ = edit_route(p, host, host, true, std.json.encode(blood_fleet_ui.Edit { phase: "open" }))?
+        let id = edit_at(path).id
+        let _ = edit_poll(p, host, RP_DIGEST, poll)?
+        assert edit_at(path).phase == "running"
+        let _ = edit_poll(p, host, RP_DIGEST, std.json.encode(blood_fleet_ui.Edit { phase: "ready", id: id.clone(), tag: "v3" }))?
+        let accepted = try { let _ = edit_route(p, host, host, true, std.json.encode(blood_fleet_ui.Edit { phase: "apply", id: id.clone() }))?; true }
+            catch { OpsError { .. } => false }
+        assert !accepted
+        let _ = edit_route(p, host, host, true, std.json.encode(blood_fleet_ui.Edit { phase: "preview", id: id.clone(), tag: "v4" }))?
+        let next = edit_at(path).id
+        let _ = edit_poll(p, host, RP_DIGEST, poll)?
+        let _ = edit_poll(p, host, RP_DIGEST, std.json.encode(blood_fleet_ui.Edit { phase: "review", id: next.clone() }))?
+        let apply = std.json.encode(blood_fleet_ui.Edit { phase: "apply", id: next.clone() })
+        let _ = edit_route(p, host, host, true, apply)?
+        let _ = edit_poll(p, host, RP_DIGEST, poll)?
+        assert edit_at(path).phase == "running" && edit_at(path).detail == "apply"
+        let replay = try { let _ = edit_route(p, host, host, true, apply)?; edit_at(path).phase == "apply" }
+            catch { OpsError { .. } => false }
+        assert !replay
+    }
+}
+
+// Real file replacement, Compose resolution, pull failure and health on a disposable hosted runner.
+test "hosted editor rehearsal keeps failed pulls off disk and applies only reviewed changes" {
+    provide { std.sys.Host, LiveRepoRead, MountHealthy } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-fleet-compose-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("root")?
+        let dir = "$root/stacks/proof"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("$root/work")?
+        let p = Paths { state: root.clone(), runtime: "$root/work", keys: root.clone(), assets: root.clone(), authority: RP }
+        let policy = EditPolicy { stack: "proof", mode: "tags", key: "APP_TAG" }
+        let name = nonce()?
+        put_text("$dir/compose.yaml", "name: proof${name[0..12]}\nservices:\n  web:\n    image: alpine:$${APP_TAG:-latest}\n    command: [sleep, '300']\n")?
+        put_text("$dir/.env", "APP_TAG=3.21\nKEY=private\n")?
+        let init = run_edit(p, policy, .Primary, root, blood_fleet_ui.Edit { phase: "open", id: nonce()? })?
+        assert init.tag == "3.21"
+        put_text("$dir/.env", "APP_TAG=3.20\n")?
+        let stale = try {
+            let _ = run_edit(p, policy, .Primary, root, blood_fleet_ui.Edit { phase: "preview", id: nonce()?, detail: init.id.clone(), tag: "3.22" })?
+            true
+        } catch { OpsError { .. } => false }
+        assert !stale
+        put_text("$dir/.env", "APP_TAG=3.21\nKEY=private\n")?
+        if std.sys.Env.var("RUNNER_ENVIRONMENT") == .Some("github-hosted") {
+            let reject = run_edit(p, policy, .Primary, root, blood_fleet_ui.Edit { phase: "preview", id: nonce()?, detail: init.id.clone(), tag: "missing-$name" })?
+            assert reject.phase == "review"
+            let failed = run_edit(p, policy, .Primary, root, blood_fleet_ui.Edit { phase: "apply", id: nonce()?, detail: reject.id.clone() })?
+            assert failed.phase == "error" && failed.detail.starts_with("Pull failed")
+            assert read_text("$dir/.env")? == "APP_TAG=3.21\nKEY=private\n"
+            let first = run_edit(p, policy, .Primary, root, blood_fleet_ui.Edit { phase: "open", id: nonce()? })?
+            let change = run_edit(p, policy, .Primary, root, blood_fleet_ui.Edit { phase: "preview", id: nonce()?, detail: first.id.clone(), tag: "3.22" })?
+            assert change.phase == "review" && change.detail.contains("alpine:3.22")
+            let done = run_edit(p, policy, .Primary, root, blood_fleet_ui.Edit { phase: "apply", id: nonce()?, detail: change.id.clone() })?
+            assert done.phase == "done"
+            assert read_text("$dir/.env")? == "APP_TAG=3.22\nKEY=private\n"
+            let files = EditPolicy { stack: "proof", mode: "files", key: "_" }
+            let opened = run_edit(p, files, .Primary, root, blood_fleet_ui.Edit { phase: "open", id: nonce()? })?
+            assert !opened.env.contains("private")
+            let reviewed = run_edit(p, files, .Primary, root, blood_fleet_ui.Edit { phase: "preview", id: nonce()?, detail: opened.id.clone(),
+                compose: opened.compose.replace("300", "301"), env: "${opened.env}EXTRA=added\n" })?
+            assert reviewed.phase == "review"
+            let applied = run_edit(p, files, .Primary, root, blood_fleet_ui.Edit { phase: "apply", id: nonce()?, detail: reviewed.id.clone() })?
+            let _ = run_cmd(dir, "docker", ["compose", "down", "--timeout", "1"])?
+            assert applied.phase == "done"
+            assert read_text("$dir/.env")?.contains("EXTRA=added")
+            assert read_text("$dir/compose.yaml")?.contains("301")
+        }
+    }
+}

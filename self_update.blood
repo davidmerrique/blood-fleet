@@ -8,7 +8,7 @@ priv fn update_repo(value: str) -> str fails { OpsError } {
 }
 priv const BUNDLE: str = "blood-fleet-linux-x86_64.tar.gz"
 priv const INSTALL: str = "/opt/blood-fleet"
-priv const BUILD_VERSION: str = "v0.10.0"
+priv const BUILD_VERSION: str = "v0.11.0"
 
 priv fn version_parts(tag: str) -> Vec<u64> fails { OpsError } {
     if !tag.starts_with("v") || tag.len() > 64 { fail invalid() }

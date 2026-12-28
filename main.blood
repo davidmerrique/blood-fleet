@@ -118,9 +118,10 @@ priv fn resolve_hosts(host_arg: str) -> Option<Vec<HostTarget>> {
 
 priv fn usage() -> str {
     """
-BloodFleet v0.10.0 — single-binary Docker stack manager (Blood + blood-web SSR/WASM)
+BloodFleet v0.11.0 — single-binary Docker stack manager (Blood + blood-web SSR/WASM)
 
 Usage:
+  blood-fleet edit-worker --repo PATH   (requires a dedicated editor credential)
   blood-fleet gateway  [--bind loopback] [--port 18780] [--assets PATH]
   blood-fleet enroll   (issue a private single-use passkey link as the gateway user)
   blood-fleet version | verify [live]
@@ -365,7 +366,7 @@ priv fn run_manager(opts: CliOpts) -> u8
     }
     let bind_addr = if opts.bind_arg == "any" { http.ANY_ADDR } else { http.LOOPBACK }
     let label = if opts.bind_arg == "any" { "0.0.0.0" } else { "127.0.0.1" }
-    std.sys.Stdio.eprintln("blood-fleet manager v0.10.0 listening on http://$label:${opts.port} (repo=${opts.repo}, assets=${opts.assets_dir})")
+    std.sys.Stdio.eprintln("blood-fleet manager v0.11.0 listening on http://$label:${opts.port} (repo=${opts.repo}, assets=${opts.assets_dir})")
     let mcfg = ManagerConfig { repo_root: opts.repo.clone(), assets_dir: opts.assets_dir.clone(), agent_token: token, observe }
     provide { BloodFleetManagerApp(mcfg) } {
         http.serve_with(
@@ -487,6 +488,7 @@ pub fn main() -> u8 {
                     "version" => { std.sys.Stdio.write_out("$BUILD_VERSION\n")?; 0 }
                     "self-update" => provide { SystemdObserver } { self_update(opts.apply)? },
                     "sample" => collector(opts)?,
+                    "edit-worker" => edit_worker(opts)?,
                     "gateway" => gateway(opts)?,
                     "page" => {
                         std.sys.Stdio.write_out(blood_fleet_ui.render_page_html(std.json.encode(blood_fleet_ui.OverviewResponse {

@@ -18,6 +18,14 @@ pub enum PendingConfirmKind {
 
 @derive(Copy, Eq, Show)
 pub enum Msg {
+    EditStack(u64)
+    EditTag
+    EditCompose
+    EditEnv
+    EditLatest
+    PreviewEdit
+    ReviseEdit
+    ApplyEdit
     Refresh
     Search
     Policy(u8)
@@ -44,6 +52,13 @@ pub enum Msg {
 
 pub struct State {
     pub overview: OverviewResponse,
+    pub editing: bool = false,
+    pub draft: Edit = Edit {},
+    pub pending_edit: str = "",
+    pub active_edit_id: str = "",
+    pub edit_url: str = "",
+    pub edit_index: u64 = 0u64,
+    pub old_tag: str = "",
     pub host_filter: u8,
     pub query: str = "",
     pub policy: u8 = 0u8,
@@ -167,6 +182,34 @@ priv fn host_name_of_code(code: u8) -> str {
 
 pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match msg {
+        .EditStack(idx) => {
+            if idx >= s.overview.stacks.len() || s.overview.stacks[idx].editor.is_empty() { return false }
+            let item = s.overview.stacks[idx]
+            s.editing = true
+            s.edit_index = idx
+            s.modal_open = true
+            s.modal_title = "Edit · ${item.host} / ${item.name}"
+            s.edit_url = "/api/edit/${item.host}/${item.name}"
+            s.draft = Edit {}
+            s.old_tag = ""
+            send_edit(mut s, mut cmds, "open")
+            true
+        }
+        .EditTag => { s.draft.tag = ev.value.clone(); true }
+        .EditLatest => { s.draft.tag = "latest"; true }
+        .EditCompose => { s.draft.compose = ev.value.clone(); true }
+        .EditEnv => { s.draft.env = ev.value.clone(); true }
+        .PreviewEdit => {
+            if !s.editing || s.busy || s.draft.phase != "ready" { return false }
+            send_edit(mut s, mut cmds, "preview")
+            true
+        }
+        .ReviseEdit => { s.draft.phase = "ready"; s.draft.detail = ""; true }
+        .ApplyEdit => {
+            if !s.editing || s.busy || s.draft.phase != "review" { return false }
+            send_edit(mut s, mut cmds, "apply")
+            true
+        }
         .Updates => {
             s.updates = true
             s.activity = false
@@ -314,6 +357,9 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
 
 // Closing an output window stops polling. An already submitted operation can still finish.
 priv fn close_dialog(mut s: State) {
+    s.editing = false
+    s.draft = Edit {}
+    s.pending_edit = ""
     s.log_url = ""
     s.modal_open = false
     s.confirm_kind = .None
@@ -329,6 +375,13 @@ priv fn close_dialog(mut s: State) {
 
 pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
     match ev {
+        .Timeout(102u32) => {
+            if !s.editing || s.busy || s.pending_edit.is_empty() { return false }
+            s.busy = true
+            let id = next_req(mut s, REQ_EDIT)
+            cmds.fetch(id, web.FetchReq.new("GET", s.edit_url))
+            false
+        }
         .Timeout(101u32) => {
             cmds.timeout(101u32, 3000u32)
             if s.busy || !s.overview.live { return false }
@@ -358,6 +411,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
         .FetchErr(req_id, why) if req_id == s.active_req_id => {
             s.busy = false
             s.polling_cmd_id = 0
+            if s.editing { edit_error(mut s, "Connection lost. Check the stack before retrying."); return true }
             if s.modal_open {
                 s.modal_text = "Network error: $why"
             } else {
@@ -370,6 +424,10 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
 }
 
 priv fn handle_fetch_ok(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) {
+    if s.active_req_kind == REQ_EDIT {
+        receive_edit(mut s, reply, mut cmds)
+        return
+    }
     if s.active_req_kind == REQ_OVERVIEW {
         if reply.status != 200u32 {
             s.banner = "Failed to refresh overview (HTTP ${reply.status})"

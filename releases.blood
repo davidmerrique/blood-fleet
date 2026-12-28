@@ -9,9 +9,6 @@ pub fn github_repo_from_image(image: str) -> Option<str> {
     if repo_part.starts_with("ghcr.io/") {
         let rest = repo_part[8..repo_part.len()].clone()
         // Special cases where image path differs slightly from GitHub repo
-        if rest.starts_with("immich-app/immich-") {
-            return .Some("immich-app/immich")
-        }
         if rest.starts_with("getarcaneapp/") {
             return .Some("getarcaneapp/arcane")
         }

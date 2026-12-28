@@ -1,0 +1,20 @@
+namespace blood_fleet_ui
+
+@derive(Eq, Show, std.Json)
+pub struct Edit {
+    pub phase: str = "",
+    pub id: str = "",
+    pub tag: str = "",
+    pub compose: str = "",
+    pub env: str = "",
+    pub detail: str = "",
+}
+
+pub fn valid_tag(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || value.starts_with(".") || value.starts_with("-") { return false }
+    for c in value.chars() {
+        if !(c >= 48u32 && c <= 57u32 || c >= 65u32 && c <= 90u32 || c >= 97u32 && c <= 122u32 ||
+             c == 45u32 || c == 95u32 || c == 46u32) { return false }
+    }
+    true
+}
