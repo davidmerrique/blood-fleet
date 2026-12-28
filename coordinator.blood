@@ -1,0 +1,69 @@
+namespace dockd
+
+/// A transaction file is written before the fast-forward. A crash or failed
+/// health check replays the same target until all its projects have converged.
+@derive(std.Json)
+priv struct Deployment {
+    pub base: str,
+    pub revision: str,
+    pub projects: Vec<str>,
+}
+
+priv fn coordinate(opts: CliOpts) -> u8
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, Notify, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { OpsError, ComposeError, std.sys.IoError }
+{
+    let repo = opts.repo
+    if opts.positional != "sync" && opts.positional != "nightly" { return 2 }
+    if !opts.apply {
+        let rc = run_sync(repo, .Primary, false)?
+        if rc != 0 || opts.positional != "nightly" { return rc }
+        return run_update(repo, .Primary, .None, false)?
+    }
+    if !HostGuard.is_mounted("/mnt/shared") || !RepoRead.git_status_porcelain(repo)?.trim().is_empty() {
+        fail OpsError { op: "coordinate", detail: "missing media or uncommitted changes" }
+    }
+    let path = "${opts.db_path}.pending"
+    let head = RepoRead.git_head(repo)?
+    let deploy = if path_exists(path) {
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            _ => fail OpsError { op: "pending", detail: "cannot read transaction" }
+        }
+        try { std.json.decode<Deployment>(text)? } catch {
+            e => fail OpsError { op: "pending", detail: "$e" }
+        }
+    } else {
+        RepoRead.git_fetch_origin(repo)?
+        let revision = RepoRead.git_origin_main(repo)?
+        let projects = RepoRead.git_changed_stacks(repo, .Primary)?
+        let plan = Deployment { base: head.clone(), revision, projects }
+        std.sys.write_text("$path.tmp", std.json.encode(plan))?
+        let _ = run_cmd("", "mv", ["--", "$path.tmp", path.clone()])?
+        plan
+    }
+    if head != deploy.base && head != deploy.revision {
+        fail OpsError { op: "coordinate", detail: "HEAD diverged from pending deployment" }
+    }
+    if head != deploy.revision {
+        let _ = run_cmd(repo, "git", ["merge", "--ff-only", deploy.revision.clone()])?
+    }
+    if RepoRead.git_head(repo)? != deploy.revision {
+        fail OpsError { op: "coordinate", detail: "target not checked out" }
+    }
+    for name in deploy.projects {
+        if !safe_target(name) { fail OpsError { op: "coordinate", detail: "unsafe project name" } }
+        if !RepoRead.stack_compose_exists(repo, .Primary, name) {
+            Journal.record_run(.Primary, name, "preserved", "removed from Git, left running")?
+            continue
+        }
+        let (_, _, sibling) = RepoRead.read_stack_compose(repo, .Primary, name)?
+        if sibling { fail OpsError { op: "coordinate", detail: "ambiguous Compose files" } }
+        let dir = std.path.join(std.path.join(repo, "stacks"), name)
+        let _ = run_cmd(dir, "docker", ["compose", "config", "-q"])?
+        let _ = ComposeExec.compose_up(dir, true)?
+        Journal.record_run(.Primary, name, "converged", deploy.revision)?
+    }
+    std.sys.Fs.remove(path)?
+    if opts.positional == "nightly" { return run_update(repo, .Primary, .None, true)? }
+    0
+}

@@ -1,0 +1,28 @@
+[Unit]
+Description=dockd passkey gateway and read-only dashboard
+After=docker.service network-online.target
+
+[Service]
+User=dockd
+StateDirectory=dockd
+StateDirectoryMode=0700
+RuntimeDirectory=dockd
+RuntimeDirectoryMode=0700
+LoadCredential=primary:/etc/dockd/primary
+LoadCredential=worker-a:/etc/dockd/worker-a
+LoadCredential=worker-b:/etc/dockd/worker-b
+LoadCredential=worker-c:/etc/dockd/worker-c
+ExecStart=/opt/dockd/current/dockd gateway --bind loopback --port 18780 --assets /opt/dockd/current/assets
+Restart=on-failure
+RestartSec=6
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryMax=512M
+TasksMax=160
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,49 @@
+namespace dockd
+
+priv fn trial_request(path: str, post: bool, status: str) needs { std.sys.Process } fails { OpsError } {
+    let args: Vec<str> = ["-q", "-sS", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}"]
+    if post { args.push("-d"); args.push("{}") }
+    args.push("http://127.0.0.1:18781$path")
+    if run_cmd("", "curl", args)? != status { fail OpsError { op: "verify", detail: "unexpected response for $path" } }
+}
+
+priv fn verify_trial(live: bool) -> u8
+    needs { std.sys.Process, std.sys.Stdio }
+    fails { OpsError, std.sys.IoError }
+{
+    let base = "http://127.0.0.1:18781"
+    let health = run_cmd("", "curl", ["-q", "-fsS", "--retry", "5", "--retry-connrefused", "$base/healthz"])?
+    if (json_str_field(health, "status") ?? "") != "ok" { fail invalid() }
+    for asset in ["/assets/blood-dom.min.js", "/assets/dockd-ui.wasm"] { trial_request(asset, false, "200")? }
+    if !run_cmd("", "curl", ["-q", "-fsS", "$base/"])?.contains("Read only") { fail invalid() }
+    for path in ["action/sync", "action/update", "action/rollback", "agent/poll/worker-a", "agent/result"] {
+        trial_request("/api/$path", true, "403")?
+    }
+    trial_request("/api/agent/heartbeat", true, "401")?
+    trial_request("/api/logs/primary/arcane", false, "403")?
+    let raw = run_cmd("", "curl", ["-q", "-fsS", "$base/api/overview"])?
+    let page = try { std.json.decode<dockd_ui.OverviewResponse>(raw)? } catch { _ => fail invalid() }
+    if !page.observe || !page.recent_commands.is_empty() || !page.recent_runs.is_empty() { fail invalid() }
+    if live {
+        if page.heartbeats.len() != 3 { fail invalid() }
+        for hb in page.heartbeats {
+            let sample = try { std.json.decode<AgentHeartbeatPayload>(hb.status_json)? } catch { _ => fail invalid() }
+            if !sample.mount_ok || hb.host != sample.host { fail invalid() }
+        }
+        for h in all_hosts() {
+            let total = 0u64
+            for st in page.stacks {
+                if st.host != h.name() { continue }
+                let running: Vec<str> = []
+                for c in st.containers { if c.state == "running" { running.push(c.service.clone()) } }
+                if running.len() != st.services.len() { fail invalid() }
+                for svc in st.services { if !running.contains(svc.name) { fail invalid() } }
+                total += running.len()
+            }
+            if total == 0 { fail invalid() }
+            std.sys.Stdio.write_out("${h.name()} · $total running\n")?
+        }
+    }
+    std.sys.Stdio.write_out("Verified observer · ${page.stacks.len()} stacks\n")?
+    0
+}

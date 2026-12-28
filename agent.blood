@@ -1,0 +1,259 @@
+namespace dockd
+
+/// Wire payloads exchanged between outbound CT agents and `dockd manager`.
+@derive(Eq, Show, std.Json)
+pub struct StackHeartbeatItem {
+    pub stack: str,
+    pub compose_file: str,
+    pub containers: Vec<dockd_ui.ContainerSummary>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentHeartbeatPayload {
+    pub host: str,
+    pub mount_ok: bool,
+    pub stacks: Vec<StackHeartbeatItem>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentPollResponse {
+    pub has_command: bool,
+    pub command: Option<dockd_ui.AgentCommand>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentResultPayload {
+    pub id: i64,
+    pub ok: bool,
+    pub output: str,
+}
+
+@derive(Eq, Show)
+pub struct AgentConfig {
+    pub manager_url: str,
+    pub host: HostTarget,
+    pub repo_root: str,
+    pub token: str,
+    pub poll_interval_s: u64,
+    pub once: bool,
+}
+
+/// Outbound-only HTTPS transport for CT agents (`worker-a`, `worker-b`, `worker-c`).
+/// Agents never bind a listening socket.
+pub service AgentTransport {
+    fn send_heartbeat(manager_url: str, token: str, payload: AgentHeartbeatPayload) fails { OpsError };
+    fn poll_command(manager_url: str, token: str, host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError };
+    fn send_result(manager_url: str, token: str, result: AgentResultPayload) fails { OpsError };
+}
+
+@derive(Copy, Eq, Show)
+pub struct AgentTickSummary {
+    pub stacks_reported: u64,
+    pub executed_command_id: Option<i64>,
+    pub command_ok: bool,
+}
+
+/// Executes a single outbound heartbeat + poll + optional local command execution cycle.
+pub fn agent_tick(cfg: AgentConfig) -> AgentTickSummary
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, Notify, AgentTransport, std.sys.Clock }
+    fails { OpsError, ComposeError }
+{
+    let mount_ok = match cfg.host.required_mount() {
+        .Some(m) => HostGuard.is_mounted(m),
+        .None => true,
+    }
+    let loaded = load_host_stacks(cfg.repo_root, cfg.host)?
+    let base = std.path.join(cfg.repo_root, cfg.host.repo_subdir())
+    let items: Vec<StackHeartbeatItem> = []
+    for item in loaded {
+        let sdir = std.path.join(base, item.spec.name)
+        let ctrs = ComposeExec.compose_ps_summary(sdir)?
+        items.push(StackHeartbeatItem {
+            stack: item.spec.name.clone(),
+            compose_file: item.spec.compose_file.clone(),
+            containers: ctrs,
+        })
+    }
+    let count = items.len()
+    let hb = AgentHeartbeatPayload {
+        host: cfg.host.name(),
+        mount_ok,
+        stacks: items,
+    }
+    AgentTransport.send_heartbeat(cfg.manager_url, cfg.token, hb)?
+
+    let maybe_cmd = AgentTransport.poll_command(cfg.manager_url, cfg.token, cfg.host)?
+    let .Some(cmd) = maybe_cmd else {
+        return AgentTickSummary {
+            stacks_reported: count,
+            executed_command_id: .None,
+            command_ok: true,
+        }
+    }
+
+    let (ok, output) = execute_agent_command(cfg.repo_root, cfg.host, cmd)
+    AgentTransport.send_result(
+        cfg.manager_url,
+        cfg.token,
+        AgentResultPayload { id: cmd.id, ok, output },
+    )?
+
+    AgentTickSummary {
+        stacks_reported: count,
+        executed_command_id: .Some(cmd.id),
+        command_ok: ok,
+    }
+}
+
+priv fn execute_agent_command(repo_root: str, host: HostTarget, cmd: dockd_ui.AgentCommand) -> (bool, str)
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, Notify, std.sys.Clock }
+{
+    let sdir = std.path.join(std.path.join(repo_root, host.repo_subdir()), cmd.stack)
+    match cmd.action {
+        "logs" => {
+            let res: Result<str, OpsError> = try ComposeExec.compose_logs(sdir, 120)
+            match res {
+                .Ok(text) => (true, text),
+                .Err(e) => (false, "logs error: ${e.detail}"),
+            }
+        }
+        "sync" => {
+            try {
+                let out = reconcile_sync(repo_root, host, cmd.apply)?
+                (true, "$out")
+            } catch {
+                OpsError { op, detail } => (false, "sync error ($op): $detail"),
+                ComposeError { stack, message } => (false, "compose error ($stack): $message"),
+            }
+        }
+        "update" => {
+            let target: Option<str> = if cmd.stack.is_empty() { .None } else { .Some(cmd.stack.clone()) }
+            try {
+                let rep = reconcile_update(repo_root, host, target, cmd.apply)?
+                (rep.blocked_mount.is_none(), "$rep")
+            } catch {
+                OpsError { op, detail } => (false, "update error ($op): $detail"),
+                ComposeError { stack, message } => (false, "compose error ($stack): $message"),
+            }
+        }
+        "rollback" => {
+            try {
+                let out = rollback_stack(repo_root, host, cmd.stack, cmd.apply)?
+                (true, "$out")
+            } catch {
+                OpsError { op, detail } => (false, "rollback error ($op): $detail"),
+            }
+        }
+        other => (false, "unsupported agent command: $other"),
+    }
+}
+
+/// Runs the outbound CT agent loop (or one tick when `cfg.once == true`).
+pub fn run_agent_loop(cfg: AgentConfig) -> u8
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, Notify, AgentTransport, std.sys.Clock, std.sys.Stdio }
+{
+    let interval = if cfg.poll_interval_s == 0 { 10 } else { cfg.poll_interval_s }
+    loop (iter: u64 = 0) {
+        let tick_ok = try {
+            let summary = agent_tick(cfg)?
+            if summary.executed_command_id is .Some(cid) {
+                std.sys.Stdio.eprintln("dockd-agent[${cfg.host.name()}]: executed command #$cid (ok=${summary.command_ok})")
+            }
+            true
+        } catch {
+            OpsError { op, detail } => {
+                std.sys.Stdio.eprintln("dockd-agent[${cfg.host.name()}]: error ($op): $detail")
+                false
+            }
+            ComposeError { stack, message } => {
+                std.sys.Stdio.eprintln("dockd-agent[${cfg.host.name()}]: compose error ($stack): $message")
+                false
+            }
+        }
+        if cfg.once {
+            break if tick_ok { 0 } else { 1 }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: (interval * 1000000000).to_i64() })
+        continue(iter + 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live outbound transport over audited system `curl` (Caddy-terminated TLS)
+// ---------------------------------------------------------------------------
+
+priv fn curl_post_json(url: str, token: str, body: str) -> str needs { std.sys.Process } fails { OpsError } {
+    let args: Vec<str> = [
+        "-fsS",
+        "-m",
+        "20",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+    ]
+    if !token.is_empty() {
+        args.push("-H")
+        args.push("Authorization: Bearer $token")
+    }
+    args.push("-d")
+    args.push(body.clone())
+    args.push(url.clone())
+    run_cmd("", "curl", args)?
+}
+
+priv fn trim_trailing_slash(u: str) -> str {
+    if u.ends_with("/") && u.len() > 1 {
+        u[0..(u.len() - 1)].clone()
+    } else {
+        u.clone()
+    }
+}
+
+pub layer CurlAgentTransport: AgentTransport needs { std.sys.Process } {
+    fn send_heartbeat(manager_url: str, token: str, payload: AgentHeartbeatPayload) fails { OpsError } {
+        let base = trim_trailing_slash(manager_url)
+        let body = std.json.encode(payload)
+        let _ = curl_post_json("$base/api/agent/heartbeat", token, body)?
+    }
+
+    fn poll_command(manager_url: str, token: str, host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
+        let base = trim_trailing_slash(manager_url)
+        let raw = curl_post_json("$base/api/agent/poll/${host.name()}", token, "{}")?
+        let decoded = try { std.json.decode<AgentPollResponse>(raw)? } catch {
+            e => fail OpsError { op: "agent_poll_decode", detail: "invalid JSON from manager: $e" }
+        }
+        if decoded.has_command { decoded.command } else { .None }
+    }
+
+    fn send_result(manager_url: str, token: str, result: AgentResultPayload) fails { OpsError } {
+        let base = trim_trailing_slash(manager_url)
+        let body = std.json.encode(result)
+        let _ = curl_post_json("$base/api/agent/result", token, body)?
+    }
+}
+
+/// One-shot CT agent for an SSH trial. The controller forwards this JSON over SSH.
+/// No manager credentials, networking, Git operations or command polling on the CT.
+pub fn live_ct_report(host: HostTarget) -> AgentHeartbeatPayload
+    needs { RepoRead, HostGuard, ComposeExec }
+    fails { OpsError }
+{
+    let mount_ok = match host.required_mount() {
+        .Some(m) => HostGuard.is_mounted(m),
+        .None => true,
+    }
+    let stacks: Vec<StackHeartbeatItem> = []
+    let names: Vec<str> = ["agents", host.name()]
+    for name in names {
+        // The flat /opt/stacks layout uses the same directory name as the manager.
+        let (file, _, sibling) = RepoRead.read_stack_compose("/opt", .Primary, name)?
+        if sibling { fail OpsError { op: "report", detail: "ambiguous Compose files for $name" } }
+        stacks.push(StackHeartbeatItem {
+            stack: name.clone(),
+            compose_file: file,
+            containers: ComposeExec.compose_ps_summary("/opt/stacks/$name")?,
+        })
+    }
+    AgentHeartbeatPayload { host: host.name(), mount_ok, stacks }
+}

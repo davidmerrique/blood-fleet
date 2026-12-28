@@ -1,0 +1,226 @@
+namespace dockd
+
+priv struct Manifest {
+    next: i64 = 0,
+    checked: str = "Never",
+    digest: str = "",
+    error: str = "Pending",
+}
+
+priv struct Collector {
+    watch: Vec<str> = [],
+    trends: Map<str, str>,
+    probes: Map<str, Manifest>,
+    probed: bool = false,
+}
+
+priv fn point(previous: str, cpu: str) -> str {
+    let n = std.num.parse_f64(cpu.replace("%", "")) ?? 0.0
+    let bar = if n < 1.0 { "▁" } else if n < 4.0 { "▂" } else if n < 9.0 { "▃" }
+        else if n < 16.0 { "▄" } else if n < 25.0 { "▅" } else if n < 36.0 { "▆" }
+        else if n < 49.0 { "▇" } else { "█" }
+    // Every code point in this internal alphabet has three UTF-8 bytes.
+    let prior = if previous.len() >= 54 { previous[3..previous.len()].clone() } else { previous.clone() }
+    "$prior$bar"
+}
+
+priv fn inspect_docker(names: Vec<str>) -> (Map<str, str>, Map<str, str>, Map<str, str>)
+    needs { std.sys.Process }
+    fails { OpsError }
+{
+    let usage: Map<str, str> = Map.new()
+    let info: Map<str, str> = Map.new()
+    let digests: Map<str, str> = Map.new()
+    if names.is_empty() { return (usage, info, digests) }
+    let stats: Vec<str> = ["stats", "--no-stream", "--format", "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}"]
+    let inspect: Vec<str> = ["inspect", "--format", "{{.Name}}|{{.Image}}|{{.State.ExitCode}}|{{.Config.Image}}"]
+    let images: Vec<str> = ["image", "inspect", "--format", "{{.Id}}|{{range .RepoDigests}}{{.}} {{end}}"]
+    stats.append_cloned(names)
+    inspect.append_cloned(names)
+    for row in run_cmd("", "docker", stats)?.lines() {
+        let f = row.split("|")
+        if f.len() == 4 { usage.insert(f[0].clone(), row.clone()) }
+    }
+    for row in run_cmd("", "docker", inspect)?.lines() {
+        let f = row.split("|")
+        if f.len() != 4 || !f[0].starts_with("/") { fail invalid() }
+        info.insert(f[0][1..f[0].len()].clone(), row.clone())
+        if !images.contains(f[1]) { images.push(f[1].clone()) }
+    }
+    for row in run_cmd("", "docker", images)?.lines() {
+        let f = row.split("|")
+        if f.len() != 2 { fail invalid() }
+        digests.insert(f[0].clone(), f[1].trim())
+    }
+    (usage, info, digests)
+}
+
+priv fn matched_digest(image: str, digests: str) -> str {
+    let repo = image_repo_part(image).replace("docker.io/", "")
+    let candidates = digests.split(" ")
+    for d in candidates {
+        let pair = d.split("@")
+        if pair.len() == 2 && (pair[0].replace("docker.io/", "") == repo || candidates.len() == 1) {
+            return pair[1].clone()
+        }
+    }
+    ""
+}
+
+// Probe at most one distinct image per tick. All subscribers share the result.
+priv fn audit_service(mut state: Collector, mut svc: dockd_ui.ServiceView, current: str, auto: bool)
+    needs { RegistryCheck, std.sys.Clock }
+{
+    let image = svc.image.clone()
+    if image.is_empty() || image.starts_with("local/") || image.contains("@") || image.contains("$") {
+        svc.verdict = if image.contains("@") { "Excluded · immutable digest" } else { "Excluded · local or unresolved image" }
+        svc.comparison = current.clone()
+        return
+    }
+    let now = seconds()
+    let result = state.probes.get(image) ?? Manifest {}
+    if now >= result.next && !state.probed && state.watch.is_empty() {
+        state.probed = true
+        result.next = now + 1800
+        match probe_digest_with_backoff(image, 1) {
+            .Digest { value } => {
+                if value.starts_with("sha256:") && value.len() == 71 && is_nonce(value[7..71]) {
+                    result.digest = value.clone()
+                    result.checked = std.time.format_rfc3339(std.sys.Clock.wall())
+                    result.next = now + 3600
+                    result.error = ""
+                } else { result.error = "Invalid registry digest" }
+            }
+            .RateLimited { detail, .. } | .Error { detail } => result.error = detail.clone(),
+            .Skipped { reason } => result.error = reason.clone(),
+        }
+        state.probes.insert(image.clone(), result.clone())
+    }
+    let label = if !result.error.is_empty() { result.error.clone() } else if current.is_empty() {
+        "No running digest"
+    } else if current == result.digest { "Current" } else { "Update available" }
+    let eligibility = if auto { "Eligible · nightly" } else { "Manual · outside nightly list" }
+    svc.verdict = "$label · $eligibility"
+    svc.checked = "Last success · ${result.checked}"
+    svc.comparison = "Running   $current\nUpstream  ${result.digest}"
+}
+
+priv fn tail_lines(containers: Vec<dockd_ui.ContainerSummary>) -> str needs { std.sys.Process } {
+    let lines: Vec<str> = []
+    for c in containers {
+        let cmd = std.sys.Command { program: "docker", args: ["logs", "--tail", "100", "--timestamps", c.name.clone()],
+            cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000 }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => continue }
+        for line in "${out.stdout}\n${out.stderr}".lines() {
+            if line.is_empty() || line.len() > 8192 { continue }
+            let first = line.split(" ")[0]
+            lines.push("$first\t${c.service} | $line")
+        }
+    }
+    lines.sort()
+    lines.reverse()
+    let joined = ""
+    let n = 0u64
+    for line in lines {
+        if n == 160 || joined.len() + line.len() > 50000 { break }
+        let i = line.find("\t") ?? 0
+        joined.push(line[(i + 1)..line.len()])
+        joined.push("\n")
+        n += 1
+    }
+    joined
+}
+
+priv fn inventory(root: str, h: HostTarget) -> Sample
+    needs { RepoRead, ComposeExec, HostGuard, std.sys.Process }
+    fails { OpsError, ComposeError }
+{
+    let name = h.name()
+    let version = run_cmd("", "docker", ["version", "--format", "{{.Server.Version}}"])?.trim()
+    let disk = run_cmd("", "df", ["--output=pcent", "/"])?.trim().lines()
+    if disk.len() < 2 { fail invalid() }
+    let report = Sample { host: name.clone(), system: "Docker $version · Disk ${disk[1].trim()}", mount_ok: true, stacks: [], lint: [] }
+    if h.required_mount() is .Some(mount) {
+        report.mount_ok = HostGuard.is_mounted(mount)
+        report.system.push(if report.mount_ok { " · NFS mounted" } else { " · NFS missing" })
+    }
+    let loaded = load_host_stacks(root, h)?
+    for item in loaded {
+        let spec = item.spec
+        if !(h is .Primary) && spec.name != name && spec.name != "agents" { continue }
+        if !safe_target(spec.name) || spec.has_sibling_compose { fail invalid() }
+        let dir = std.path.join(std.path.join(root, stack_subdir(root, h)), spec.name)
+        let services: Vec<dockd_ui.ServiceView> = []
+        for s in spec.services {
+            services.push(dockd_ui.ServiceView { name: s.name.clone(), image: s.image.clone(), policy: s.policy.label() })
+        }
+        for f in lint_stack(spec, item.raw_yaml) {
+            report.lint.push(dockd_ui.LintItemView { host: name.clone(), stack: spec.name.clone(),
+                service: f.service.clone(), severity: if f.severity is .Error { "error" } else { "warn" },
+                rule: f.rule.clone(), message: f.message.clone() })
+        }
+        report.stacks.push(dockd_ui.StackView { host: name.clone(), name: spec.name.clone(),
+            compose_file: spec.compose_file.clone(), auto_update: spec.auto_update, services,
+            containers: ComposeExec.compose_ps_summary(dir)? })
+    }
+    if report.stacks.is_empty() || (!(h is .Primary) && report.stacks.len() != 2) { fail invalid() }
+    report
+}
+
+priv fn collect(mut state: Collector, p: Paths, h: HostTarget, root: str) -> Sample
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { OpsError, ComposeError }
+{
+    let report = inventory(root, h)?
+    let names: Vec<str> = []
+    for st in report.stacks {
+        for c in st.containers {
+            if !safe_target(c.name) { fail invalid() }
+            names.push(c.name.clone())
+        }
+    }
+    let (stats, info, digests) = inspect_docker(names)?
+    state.probed = false
+    let rows: Vec<dockd_ui.StackView> = []
+    for st in report.stacks {
+        let containers: Vec<dockd_ui.ContainerSummary> = []
+        for item in st.containers {
+            let c = item.clone()
+            let f = (info.get(c.name) ?? "").split("|")
+            if f.len() != 4 { fail invalid() }
+            c.image = f[3].clone()
+            if c.state != "running" { c.status.push(" · exit ${f[2]}") }
+            let parts = (stats.get(c.name) ?? "").split("|")
+            if parts.len() == 4 {
+                let cpu = parts[1]
+                let ram = parts[2].split("/")[0].trim()
+                c.metrics = "CPU $cpu · RAM $ram · RX/TX ${parts[3]}"
+                c.trend = point(state.trends.get(c.name) ?? "", cpu)
+                state.trends.insert(c.name.clone(), c.trend.clone())
+            }
+            containers.push(move c)
+        }
+        let services: Vec<dockd_ui.ServiceView> = []
+        for declared in st.services {
+            let svc = declared.clone()
+            let current = ""
+            for c in containers {
+                if c.service != svc.name { continue }
+                let f = (info.get(c.name) ?? "").split("|")
+                svc.image = c.image.clone()
+                current = matched_digest(c.image, digests.get(f[1]) ?? "")
+                break
+            }
+            audit_service(mut state, mut svc, current, st.auto_update)
+            services.push(move svc)
+        }
+        if state.watch.contains(st.name) {
+            report.logs.push(dockd_ui.LogsResponse { queued: false, command_id: 0, host: h.name(),
+                stack: st.name.clone(), logs: tail_lines(containers) })
+        }
+        rows.push(dockd_ui.StackView { containers, services, ..st.clone() })
+    }
+    report.stacks = move rows
+    if h is .Primary { report.nightly = nightly(p, report.stacks) ?? "Nightly journal unavailable" }
+    report
+}

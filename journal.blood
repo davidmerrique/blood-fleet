@@ -1,0 +1,386 @@
+namespace dockd
+
+/// Disposable local journal capability backed by `bsqlite`.
+/// Stores pre-update digest snapshots (enabling rollback on floating tags) and audit runs.
+pub service Journal {
+    fn record_snapshot(host: HostTarget, stack: str, entries: Vec<dockd_ui.ServiceDigest>) fails { OpsError };
+    fn latest_snapshot(host: HostTarget, stack: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError };
+    fn record_run(host: HostTarget, stack: str, outcome: str, detail: str) fails { OpsError };
+    fn recent_runs(host: HostTarget, limit: u64) -> Vec<dockd_ui.RunRecord> fails { OpsError };
+}
+
+/// Disposable coordination store for outbound CT agents (heartbeats + command queue).
+pub service AgentStore {
+    fn upsert_heartbeat(host: HostTarget, status_json: str) fails { OpsError };
+    fn list_heartbeats() -> Vec<dockd_ui.AgentHeartbeat> fails { OpsError };
+    fn enqueue_command(host: HostTarget, action: str, stack: str, apply: bool) -> i64 fails { OpsError };
+    fn claim_next_command(host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError };
+    fn complete_command(id: i64, ok: bool, output: str) fails { OpsError };
+    fn get_command(id: i64) -> Option<dockd_ui.AgentCommand> fails { OpsError };
+    fn recent_commands(limit: u64) -> Vec<dockd_ui.AgentCommand> fails { OpsError };
+}
+
+priv fn init_journal_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { OpsError } {
+    let sqls: Vec<str> = [
+        """
+CREATE TABLE IF NOT EXISTS rollback_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at_ns INTEGER NOT NULL,
+    host TEXT NOT NULL,
+    stack TEXT NOT NULL,
+    service TEXT NOT NULL,
+    image_ref TEXT NOT NULL,
+    repo_digest TEXT NOT NULL,
+    image_id TEXT NOT NULL
+)
+""",
+        """
+CREATE TABLE IF NOT EXISTS update_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at_ns INTEGER NOT NULL,
+    host TEXT NOT NULL,
+    stack TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL
+)
+""",
+        """
+CREATE TABLE IF NOT EXISTS agent_heartbeats (
+    host TEXT PRIMARY KEY,
+    seen_at_ns INTEGER NOT NULL,
+    status_json TEXT NOT NULL
+)
+""",
+        """
+CREATE TABLE IF NOT EXISTS agent_commands (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_ns INTEGER NOT NULL,
+    host TEXT NOT NULL,
+    action TEXT NOT NULL,
+    stack TEXT NOT NULL,
+    apply INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    output TEXT NOT NULL
+)
+""",
+    ]
+    for sql in sqls {
+        let _ = try { db.exec(sql)? } catch {
+            e => fail OpsError { op: "journal_schema", detail: "schema init failed: $e" }
+        }
+    }
+}
+
+priv fn open_journal_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { OpsError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(db_path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            try { std.sys.Fs.make_dir_all(dir)? } catch {
+                e => fail OpsError { op: "journal_mkdir", detail: "cannot create $dir: $e" }
+            }
+        }
+    }
+    let db = try { bsqlite.Database.open_rw(db_path)? } catch {
+        e => fail OpsError { op: "journal_open", detail: "cannot open $db_path: $e" }
+    }
+    errdefer bsqlite.Database.close(move db)
+    init_journal_schema(mut db)?
+    db
+}
+
+priv fn cell_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(val) = rows.cell(row, col) else { return "" }
+    match val {
+        .Text(bytes) => std.text.from_utf8_slice(bytes) ?? "",
+        .Int(n) => "$n",
+        _ => "",
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(val) = rows.cell(row, col) else { return 0 }
+    match val {
+        .Int(n) => n,
+        _ => 0,
+    }
+}
+
+priv fn txt(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+/// Live `Journal` layer backed by Blood's native `bsqlite` engine.
+pub layer BsqliteJournal(db_path: str): Journal needs { std.sys.Fs, std.sys.Clock } {
+    fn record_snapshot(host: HostTarget, stack: str, entries: Vec<dockd_ui.ServiceDigest>) fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let now = std.sys.Clock.wall().ns
+        for e in entries {
+            let params: Vec<bsqlite.OwnedVal> = [
+                .Int(now),
+                txt(host.name()),
+                txt(stack),
+                txt(e.service),
+                txt(e.image_ref),
+                txt(e.repo_digest),
+                txt(e.image_id),
+            ]
+            let _ = try {
+                db.exec_params(
+                    "INSERT INTO rollback_snapshots (recorded_at_ns, host, stack, service, image_ref, repo_digest, image_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params,
+                )?
+            } catch {
+                err => fail OpsError { op: "journal_insert_snapshot", detail: "$err" }
+            }
+        }
+    }
+
+    fn latest_snapshot(host: HostTarget, stack: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let ts_params: Vec<bsqlite.OwnedVal> = [txt(host.name()), txt(stack)]
+        let ts_rows = try {
+            db.query_params(
+                "SELECT MAX(recorded_at_ns) FROM rollback_snapshots WHERE host = ?1 AND stack = ?2",
+                ts_params,
+            )?
+        } catch {
+            err => fail OpsError { op: "journal_latest_ts", detail: "$err" }
+        }
+        if ts_rows.is_empty() {
+            return []
+        }
+        let latest_ts: Option<i64> = match ts_rows.cell(0, 0) {
+            .Some(.Int(ts)) => .Some(ts),
+            _ => .None,
+        }
+        let .Some(ts_val) = latest_ts else {
+            return []
+        }
+        let params: Vec<bsqlite.OwnedVal> = [txt(host.name()), txt(stack), .Int(ts_val)]
+        let rows = try {
+            db.query_params(
+                "SELECT service, image_ref, repo_digest, image_id FROM rollback_snapshots WHERE host = ?1 AND stack = ?2 AND recorded_at_ns = ?3 ORDER BY service",
+                params,
+            )?
+        } catch {
+            err => fail OpsError { op: "journal_latest_snapshot", detail: "$err" }
+        }
+        let out: Vec<dockd_ui.ServiceDigest> = []
+        for i in 0..rows.len() {
+            out.push(dockd_ui.ServiceDigest {
+                service: cell_text(rows, i, 0),
+                image_ref: cell_text(rows, i, 1),
+                repo_digest: cell_text(rows, i, 2),
+                image_id: cell_text(rows, i, 3),
+            })
+        }
+        out
+    }
+
+    fn record_run(host: HostTarget, stack: str, outcome: str, detail: str) fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let now = std.sys.Clock.wall().ns
+        let params: Vec<bsqlite.OwnedVal> = [
+            .Int(now),
+            txt(host.name()),
+            txt(stack),
+            txt(outcome),
+            txt(detail),
+        ]
+        let _ = try {
+            db.exec_params(
+                "INSERT INTO update_runs (recorded_at_ns, host, stack, outcome, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params,
+            )?
+        } catch {
+            err => fail OpsError { op: "journal_record_run", detail: "$err" }
+        }
+    }
+
+    fn recent_runs(host: HostTarget, limit: u64) -> Vec<dockd_ui.RunRecord> fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [txt(host.name()), .Int(limit.to_i64())]
+        let rows = try {
+            db.query_params(
+                "SELECT recorded_at_ns, host, stack, outcome, detail FROM update_runs WHERE host = ?1 ORDER BY id DESC LIMIT ?2",
+                params,
+            )?
+        } catch {
+            err => fail OpsError { op: "journal_recent_runs", detail: "$err" }
+        }
+        let out: Vec<dockd_ui.RunRecord> = []
+        for i in 0..rows.len() {
+            out.push(dockd_ui.RunRecord {
+                recorded_at_ns: cell_i64(rows, i, 0),
+                host: cell_text(rows, i, 1),
+                stack: cell_text(rows, i, 2),
+                outcome: cell_text(rows, i, 3),
+                detail: cell_text(rows, i, 4),
+            })
+        }
+        out
+    }
+}
+
+priv fn row_to_command(rows: bsqlite.RowSet, i: u64) -> dockd_ui.AgentCommand {
+    dockd_ui.AgentCommand {
+        id: cell_i64(rows, i, 0),
+        created_at_ns: cell_i64(rows, i, 1),
+        host: cell_text(rows, i, 2),
+        action: cell_text(rows, i, 3),
+        stack: cell_text(rows, i, 4),
+        apply: cell_i64(rows, i, 5) != 0,
+        status: cell_text(rows, i, 6),
+        output: cell_text(rows, i, 7),
+    }
+}
+
+/// Live `AgentStore` layer sharing the same disposable `bsqlite` database file.
+pub layer BsqliteAgentStore(db_path: str): AgentStore needs { std.sys.Fs, std.sys.Clock } {
+    fn upsert_heartbeat(host: HostTarget, status_json: str) fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let now = std.sys.Clock.wall().ns
+        let del_params: Vec<bsqlite.OwnedVal> = [txt(host.name())]
+        let _ = try {
+            db.exec_params("DELETE FROM agent_heartbeats WHERE host = ?1", del_params)?
+        } catch {
+            err => fail OpsError { op: "agent_hb_delete", detail: "$err" }
+        }
+        let ins_params: Vec<bsqlite.OwnedVal> = [txt(host.name()), .Int(now), txt(status_json)]
+        let _ = try {
+            db.exec_params(
+                "INSERT INTO agent_heartbeats (host, seen_at_ns, status_json) VALUES (?1, ?2, ?3)",
+                ins_params,
+            )?
+        } catch {
+            err => fail OpsError { op: "agent_hb_insert", detail: "$err" }
+        }
+    }
+
+    fn list_heartbeats() -> Vec<dockd_ui.AgentHeartbeat> fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let rows = try {
+            db.query("SELECT host, seen_at_ns, status_json FROM agent_heartbeats ORDER BY host")?
+        } catch {
+            err => fail OpsError { op: "agent_hb_list", detail: "$err" }
+        }
+        let out: Vec<dockd_ui.AgentHeartbeat> = []
+        for i in 0..rows.len() {
+            out.push(dockd_ui.AgentHeartbeat {
+                host: cell_text(rows, i, 0),
+                seen_at_ns: cell_i64(rows, i, 1),
+                status_json: cell_text(rows, i, 2),
+            })
+        }
+        out
+    }
+
+    fn enqueue_command(host: HostTarget, action: str, stack: str, apply: bool) -> i64 fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let now = std.sys.Clock.wall().ns
+        let apply_i: i64 = if apply { 1 } else { 0 }
+        let params: Vec<bsqlite.OwnedVal> = [
+            .Int(now),
+            txt(host.name()),
+            txt(action),
+            txt(stack),
+            .Int(apply_i),
+            txt("pending"),
+            txt(""),
+        ]
+        let _ = try {
+            db.exec_params(
+                "INSERT INTO agent_commands (created_at_ns, host, action, stack, apply, status, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params,
+            )?
+        } catch {
+            err => fail OpsError { op: "agent_cmd_enqueue", detail: "$err" }
+        }
+        db.last_insert_rowid()
+    }
+
+    fn claim_next_command(host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [txt(host.name()), txt("pending")]
+        let rows = try {
+            db.query_params(
+                "SELECT id, created_at_ns, host, action, stack, apply, status, output FROM agent_commands WHERE host = ?1 AND status = ?2 ORDER BY id ASC LIMIT 1",
+                params,
+            )?
+        } catch {
+            err => fail OpsError { op: "agent_cmd_claim_sel", detail: "$err" }
+        }
+        if rows.is_empty() {
+            return .None
+        }
+        let cmd = row_to_command(rows, 0)
+        let upd: Vec<bsqlite.OwnedVal> = [txt("running"), .Int(cmd.id)]
+        let _ = try {
+            db.exec_params("UPDATE agent_commands SET status = ?1 WHERE id = ?2", upd)?
+        } catch {
+            err => fail OpsError { op: "agent_cmd_claim_upd", detail: "$err" }
+        }
+        .Some(dockd_ui.AgentCommand { status: "running", ..cmd })
+    }
+
+    fn complete_command(id: i64, ok: bool, output: str) fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let st = if ok { "done" } else { "failed" }
+        let params: Vec<bsqlite.OwnedVal> = [txt(st), txt(output), .Int(id)]
+        let _ = try {
+            db.exec_params("UPDATE agent_commands SET status = ?1, output = ?2 WHERE id = ?3", params)?
+        } catch {
+            err => fail OpsError { op: "agent_cmd_complete", detail: "$err" }
+        }
+    }
+
+    fn get_command(id: i64) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [.Int(id)]
+        let rows = try {
+            db.query_params(
+                "SELECT id, created_at_ns, host, action, stack, apply, status, output FROM agent_commands WHERE id = ?1",
+                params,
+            )?
+        } catch {
+            err => fail OpsError { op: "agent_cmd_get", detail: "$err" }
+        }
+        if rows.is_empty() {
+            return .None
+        }
+        .Some(row_to_command(rows, 0))
+    }
+
+    fn recent_commands(limit: u64) -> Vec<dockd_ui.AgentCommand> fails { OpsError } {
+        let db = open_journal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [.Int(limit.to_i64())]
+        let rows = try {
+            db.query_params(
+                "SELECT id, created_at_ns, host, action, stack, apply, status, output FROM agent_commands ORDER BY id DESC LIMIT ?1",
+                params,
+            )?
+        } catch {
+            err => fail OpsError { op: "agent_cmd_recent", detail: "$err" }
+        }
+        let out: Vec<dockd_ui.AgentCommand> = []
+        for i in 0..rows.len() {
+            out.push(row_to_command(rows, i))
+        }
+        out
+    }
+}

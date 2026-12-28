@@ -1,0 +1,39 @@
+---
+- name: Read the matching credential on Primary
+  ansible.builtin.slurp:
+    src: "/etc/dockd/{{ item.host }}"
+  register: credential
+  no_log: true
+- name: Relay credential privately
+  delegate_to: hypervisor
+  ansible.builtin.copy:
+    content: "{{ credential.content | b64decode }}"
+    dest: "{{ relay.path }}/key"
+    mode: "0600"
+  no_log: true
+- name: Install collector on the verified guest
+  delegate_to: hypervisor
+  register: guest_result
+  retries: 3
+  delay: 2
+  until: guest_result.rc == 0
+  ansible.builtin.shell: |
+    set -eu
+    trap '' HUP
+    cd {{ relay.path }}
+    id={{ item.id }}
+    dest={{ destination }}
+    pct exec "$id" -- install -d -m 700 /etc/dockd "$dest"
+    pct push "$id" dockd "$dest/dockd.new" --perms 0700
+    pct exec "$id" -- mv "$dest/dockd.new" "$dest/dockd"
+    pct push "$id" dockd-sample.service "$dest/dockd-sample.service" --perms 0644
+    test "$(pct exec "$id" -- "$dest/dockd" version)" = "{{ release }}"
+    if test "{{ stage_only | default(false) | bool | lower }}" = true; then exit 0; fi
+    pct push "$id" domain /etc/dockd-domain --perms 0644
+    pct push "$id" key /etc/dockd/{{ item.host }} --perms 0600
+    pct exec "$id" -- ln -sfn releases/{{ release }} /opt/dockd/next
+    pct exec "$id" -- mv -Tf /opt/dockd/next /opt/dockd/current
+    pct exec "$id" -- install -m 644 "$dest/dockd-sample.service" /etc/systemd/system/
+    pct exec "$id" -- systemctl daemon-reload
+    pct exec "$id" -- systemctl enable dockd-sample.service
+    pct exec "$id" -- systemctl restart dockd-sample.service

@@ -1,0 +1,385 @@
+namespace dockd_ui
+
+priv fn fold_ascii(value: str) -> str {
+    let result = ""
+    for c in value.chars() {
+        std.text.push_char(mut result, std.text.Char(if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }))
+    }
+    result
+}
+
+priv fn matches_stack(s: State, st: StackView, query: str) -> bool {
+    if s.host_filter != 0u8 && host_code_of(st.host) != s.host_filter { return false }
+    if (s.policy == 1u8 && !st.auto_update) || (s.policy == 2u8 && st.auto_update) { return false }
+    if s.issues_only && stack_lint_count(s.overview.lint, st.host, st.name) == 0u64 { return false }
+    if query.is_empty() || fold_ascii(st.name).contains(query) || st.host.contains(query) { return true }
+    for svc in st.services {
+        if fold_ascii(svc.name).contains(query) || fold_ascii(svc.image).contains(query) { return true }
+    }
+    false
+}
+
+priv fn pressed(active: bool, mut v: web.View<Msg>) {
+    v.attr("aria-pressed", if active { "true" } else { "false" })
+}
+
+priv fn count_label(n: u64, noun: str) -> str {
+    if n == 1u64 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("app")
+        v.header { v =>
+            v.div { v =>
+                v.class("wrap top")
+                v.div { v =>
+                    v.class("brand")
+                    brand(mut v)
+                    v.text("dockd")
+                }
+                v.nav { v =>
+                    v.button { v =>
+                        pressed(!s.activity && !s.updates, mut v)
+                        v.on_click(.Activity(false))
+                        icon("overview", mut v)
+                        v.text("Overview")
+                    }
+                    if s.overview.live {
+                        v.button { v =>
+                            pressed(s.updates, mut v)
+                            v.on_click(.Updates)
+                            icon("tag", mut v)
+                            v.text("Updates")
+                        }
+                    }
+                    v.button { v =>
+                        pressed(s.activity, mut v)
+                        v.on_click(.Activity(true))
+                        icon("activity", mut v)
+                        v.text("Activity")
+                    }
+                }
+                v.span { v =>
+                    v.class("agents")
+                    if s.overview.live {
+                        let online = 0u64
+                        for hb in s.overview.heartbeats { if hb.connection == "Online" { online += 1u64 } }
+                        v.text("$online/4 online")
+                    } else {
+                        v.text("${s.overview.heartbeats.len()}/3 agents seen")
+                    }
+                }
+                v.button { v =>
+                    v.class("btn refresh")
+                    v.attr("aria-label", "Refresh")
+                    v.disabled(s.busy)
+                    v.on_click(.Refresh)
+                    icon("refresh", mut v)
+                    v.span { v => v.text(if s.busy && !s.modal_open { "Loading" } else { "Refresh" }) }
+                }
+            }
+        }
+        v.main_el { v =>
+            v.class("wrap")
+            if !s.banner.is_empty() {
+                v.div { v => v.attr("role", "alert"); v.class("error"); v.text(s.banner) }
+            }
+            if s.updates {
+                draw_updates(s, mut v)
+            } else if s.activity {
+                draw_activity(s, mut v)
+            } else {
+                draw_hosts(s, mut v)
+                draw_stacks(s, mut v)
+            }
+        }
+        draw_dialog(s, mut v)
+    }
+}
+
+priv fn draw_hosts(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("hosts")
+        v.div { v =>
+            v.class("heading")
+            v.h1 { v => v.text("Hosts") }
+            if s.overview.observe { v.span { v => v.class("count"); v.text("Read only") } }
+            if s.host_filter != 0u8 {
+                v.button { v =>
+                    v.class("quiet")
+                    v.on_click(.FilterHost(0u8))
+                    v.text("Show all")
+                }
+                if !s.overview.observe {
+                    v.button { v =>
+                        v.class("btn sync")
+                        v.disabled(s.busy && !s.modal_open)
+                        v.attr("data-bw-dialog-open", "output")
+                        v.on_click(.SyncHost(s.host_filter))
+                        icon("sync", mut v)
+                        v.text("Preview sync")
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("fleet")
+            let hosts: Vec<str> = ["primary", "worker-a", "worker-b", "worker-c"]
+            for host in hosts {
+                let stacks = 0u64
+                let services = 0u64
+                for st in s.overview.stacks {
+                    if st.host == host {
+                        stacks += 1u64
+                        services += st.services.len()
+                    }
+                }
+                let code = host_code_of(host)
+                let seen = host_has_heartbeat(s.overview.heartbeats, host)
+                v.button { v =>
+                    v.class("host $host")
+                    pressed(s.host_filter == code, mut v)
+                    v.on_click(.FilterHost(code))
+                    for hb in s.overview.heartbeats {
+                        if hb.host == host { v.title_attr("Last heartbeat · ${timestamp(hb.seen_at_ns)}") }
+                    }
+                    v.strong { v => v.class("hostname"); v.text(host) }
+                    v.span { v =>
+                        v.class("totals")
+                        v.text(count_label(stacks, "stack"))
+                        v.span { v => v.text(" · ") }
+                        v.text(count_label(services, "service"))
+                    }
+                    if s.overview.live {
+                        for hb in s.overview.heartbeats {
+                            if hb.host == host {
+                                v.span { v => v.class(if hb.connection == "Online" { "seen" } else { "unseen" }); v.text(hb.connection) }
+                                v.span { v => v.class("system"); v.text(hb.system) }
+                            }
+                        }
+                    } else {
+                    v.span { v =>
+                        v.class(if seen || code == 1u8 { "seen" } else { "unseen" })
+                        v.text(if code == 1u8 { "Local manager" } else if seen { "Agent seen" } else { "No heartbeat" })
+                    }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_stacks(s: State, mut v: web.View<Msg>) {
+    let query = fold_ascii(s.query.trim())
+    let rows: Vec<u64> = []
+    for idx in 0..s.overview.stacks.len() {
+        if matches_stack(s, s.overview.stacks[idx], query) { rows.push(idx) }
+    }
+    let errors = 0u64
+    let warnings = 0u64
+    for item in s.overview.lint {
+        for idx in rows {
+            let st = s.overview.stacks[idx]
+            if item.host == st.host && item.stack == st.name {
+                if item.severity == "error" { errors += 1u64 } else { warnings += 1u64 }
+                break
+            }
+        }
+    }
+    v.section { v =>
+        v.div { v =>
+            v.class("toolbar")
+            v.div { v =>
+                v.class("heading")
+                v.h2 { v => v.text("Stacks") }
+                v.span { v => v.class("count"); v.attr("aria-live", "polite"); v.text("${rows.len()}") }
+                if errors + warnings > 0u64 || s.issues_only {
+                    v.button { v =>
+                        v.class(if errors > 0u64 { "issues danger" } else { "issues" })
+                        v.on_click(.ToggleIssues)
+                        v.title_attr("Show only stacks with lint findings")
+                        pressed(s.issues_only, mut v)
+                        icon("alert", mut v)
+                        if errors > 0u64 { v.text(count_label(errors, "error")) }
+                        if warnings > 0u64 { v.text(count_label(warnings, "warning")) }
+                        if errors + warnings == 0u64 { v.text("Lint only") }
+                        if s.issues_only { icon("close", mut v) }
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("controls")
+                v.div { v =>
+                    v.class("search")
+                    icon("search", mut v)
+                    v.input { v =>
+                        v.attr("type", "search")
+                        v.attr("placeholder", "Search stacks…")
+                        v.attr("aria-label", "Search stacks, hosts, services or images")
+                        v.attr("autocapitalize", "none")
+                        v.attr("spellcheck", "false")
+                        v.value_prop(s.query)
+                        v.on_input(.Search)
+                    }
+                }
+                v.div { v =>
+                    v.class("segment")
+                    let labels: Vec<str> = ["All", "Auto", "Manual"]
+                    for i in 0..labels.len() {
+                        v.button { v =>
+                            pressed(s.policy == i.to_u8(), mut v)
+                            v.on_click(.Policy(i.to_u8()))
+                            v.text(labels[i])
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("list")
+            v.bool_attr("inert", s.busy && !s.modal_open)
+            if rows.is_empty() {
+                v.div { v =>
+                    v.class("empty")
+                    if s.overview.stacks.is_empty() {
+                        v.text("No stacks found in this checkout.")
+                    } else {
+                        v.text("No stacks match these filters.")
+                        v.button { v => v.class("btn"); v.on_click(.ResetFilters); v.text("Clear filters") }
+                    }
+                }
+            } else {
+                v.div { v =>
+                    v.class("columns headings")
+                    v.span { v => v.text("Stack") }
+                    v.span { v => v.text("Host") }
+                    v.span { v => v.text("Services") }
+                    v.span { v => v.text("Updates") }
+                    v.span { v => v.text(if s.overview.observe { "Containers" } else { "Actions" }) }
+                }
+                for idx in rows {
+                    draw_row(s, s.overview.stacks[idx], idx, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_row(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
+    let expanded = s.expanded == .Some(idx)
+    let issues = stack_lint_count(s.overview.lint, st.host, st.name)
+    v.div { v =>
+        v.key("${st.host}/${st.name}")
+        v.class("row")
+        v.div { v =>
+            v.class("columns data")
+            v.button { v =>
+                v.class("name")
+                v.title_attr(st.name)
+                v.attr("aria-expanded", if expanded { "true" } else { "false" })
+                v.on_click(.ToggleStack(idx))
+                v.span { v =>
+                    v.class("glyph")
+                    v.attr("data-stack", st.name)
+                    icon(st.name, mut v)
+                }
+                v.span { v => v.class(if expanded { "label full" } else { "label" }); v.text(st.name) }
+                if issues > 0u64 {
+                    v.span { v => v.class("flag"); v.title_attr("Lint findings"); icon("alert", mut v) }
+                }
+            }
+            v.span { v => v.class("hostname ${st.host}"); v.text(st.host) }
+            v.span { v => v.class("services"); v.text(count_label(st.services.len(), "service")) }
+            v.span { v =>
+                v.class(if st.auto_update { "auto" } else { "manual" })
+                icon(if st.auto_update { "auto" } else { "manual" }, mut v)
+                v.text(if st.auto_update { "Auto" } else { "Manual" })
+            }
+            v.div { v =>
+                v.class("quick")
+                if s.overview.observe {
+                    let running = 0u64
+                    for c in st.containers {
+                        if c.state == "running" { running += 1u64 }
+                    }
+                    v.span { v =>
+                        v.class("sample")
+                        v.text(if st.containers.is_empty() { "No data" } else { "$running/${st.containers.len()} running" })
+                    }
+                } else {
+                    action("Logs", "logs", .ViewLogs(idx), st.name, mut v)
+                    action("Releases", "tag", .ViewReleases(idx), st.name, mut v)
+                }
+                v.button { v =>
+                    v.class("expand")
+                    v.attr("aria-label", "Details for ${st.host} / ${st.name}")
+                    v.attr("aria-expanded", if expanded { "true" } else { "false" })
+                    v.on_click(.ToggleStack(idx))
+                    icon("down", mut v)
+                }
+            }
+        }
+        if s.issues_only && !expanded { draw_issues(s, st, mut v) }
+        if expanded { draw_details(s, st, idx, mut v) }
+    }
+}
+
+priv fn action(label: str, symbol: str, msg: Msg, stack: str, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class("action")
+        v.attr("aria-label", "$label · $stack")
+        v.title_attr(label)
+        v.on_click(msg)
+        v.attr("data-bw-dialog-open", "output")
+        if !symbol.is_empty() { icon(symbol, mut v) }
+        v.span { v => v.text(label) }
+    }
+}
+
+priv fn draw_details(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("detail")
+        draw_issues(s, st, mut v)
+        for svc in st.services {
+            v.div { v =>
+                v.class("service")
+                v.strong { v => v.text(svc.name) }
+                v.code { v => v.text(svc.image) }
+                v.span { v => v.text(svc.policy) }
+            }
+        }
+        for c in st.containers {
+            v.div { v => v.class("runtime"); v.text("${c.name} · ${c.state} · ${c.status}")
+                if !c.metrics.is_empty() {
+                    v.span { v => v.class("trend"); v.title_attr("Recent CPU usage"); v.text(c.trend) }
+                    v.span { v => v.text(c.metrics) }
+                } }
+        }
+        v.div { v =>
+            v.class("actions")
+            v.code { v => v.text(st.compose_file) }
+            if s.overview.live {
+                action("Logs", "logs", .ViewLogs(idx), st.name, mut v)
+                action("Releases", "tag", .ViewReleases(idx), st.name, mut v)
+            }
+            if !s.overview.observe {
+                action("Check for updates", "", .CheckUpdate(idx), st.name, mut v)
+                action("Roll back", "", .RequestRollback(idx), st.name, mut v)
+                action("Update", "", .RequestUpdate(idx), st.name, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_issues(s: State, st: StackView, mut v: web.View<Msg>) {
+    for f in s.overview.lint {
+        if f.host == st.host && f.stack == st.name {
+            v.div { v =>
+                v.class(if f.severity == "error" { "error" } else { "warning" })
+                v.strong { v => v.text("${f.service} · ${f.rule}") }
+                v.text(f.message)
+            }
+        }
+    }
+}

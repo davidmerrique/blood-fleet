@@ -1,0 +1,212 @@
+namespace dockd
+
+// The production app is independent of DockdManagerApp. There is no Docker,
+// command queue or write-capable reconciliation layer in its capabilities.
+@derive(std.Json)
+priv struct Sample {
+    host: str,
+    system: str,
+    mount_ok: bool,
+    error: bool = false,
+    stacks: Vec<dockd_ui.StackView>,
+    lint: Vec<dockd_ui.LintItemView>,
+    nightly: str = "",
+    logs: Vec<dockd_ui.LogsResponse> = [],
+}
+
+@derive(std.Json)
+priv struct WatchList {
+    watch: Vec<str>,
+}
+
+priv fn empty_sample(host: str) -> Sample {
+    Sample { host: host.clone(), system: "Waiting for sample", mount_ok: false, error: true, stacks: [], lint: [] }
+}
+
+priv fn sample_at(p: Paths, host: str) -> Sample needs { std.sys.Fs } {
+    let path = "${p.runtime}/sample-$host"
+    std.json.decode<Sample>(read_text(path) ?? "") ?? empty_sample(host)
+}
+
+priv fn connectivity(elapsed: i64, error: bool) -> str {
+    if elapsed > 90 { "Disconnected" } else if elapsed > 35 { "Stale" } else if error { "Inspect failed" } else { "Online" }
+}
+
+priv fn fleet(p: Paths) -> dockd_ui.OverviewResponse needs { std.sys.Fs, std.sys.Clock } {
+    let view = dockd_ui.OverviewResponse {
+        observe: true, live: true, stacks: [], lint: [], heartbeats: [], recent_runs: [], recent_commands: [],
+    }
+    for h in all_hosts() {
+        let host = h.name()
+        let report = sample_at(p, host)
+        let path = "${p.runtime}/sample-$host"
+        let connection = connectivity(age(path), report.error)
+        let seen = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        view.heartbeats.push(dockd_ui.AgentHeartbeat {
+            host: host.clone(), connection, system: report.system.clone(), status_json: "", seen_at_ns: seen,
+        })
+        if h is .Primary { view.nightly = report.nightly.clone() }
+        for st in report.stacks { if st.host == host { view.stacks.push(st.clone()) } }
+        for f in report.lint { if f.host == host { view.lint.push(f.clone()) } }
+    }
+    view
+}
+
+priv fn report_route(p: Paths, host: str, bearer: str, body: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { OpsError }
+{
+    if HostTarget.from_name(host).is_none() || !is_nonce(bearer) ||
+        !secret_matches(bearer, read_text("${p.keys}/$host")?.trim()) {
+        return http.Response.error_json(401, "denied", "Invalid agent credential")
+    }
+    let report = try { std.json.decode<Sample>(body)? } catch { _ => fail invalid() }
+    if report.host != host { fail invalid() }
+    let path = "${p.runtime}/sample-$host"
+    if report.error {
+        let old = sample_at(p, host)
+        old.error = true
+        old.system = "Inspection failed · last known sample"
+        put_text(path, std.json.encode(old))?
+        return http.Response.json(200, WatchList { watch: [] })
+    }
+    let watched: Vec<str> = []
+    for stack in report.stacks {
+        let name = stack.name
+        if stack.host != host || !safe_target(name) || name.len() > 120 { fail invalid() }
+        if host != "primary" && name != "agents" && name != host { fail invalid() }
+        let suffix = "$host-$name"
+        let tail = "${p.runtime}/logs-$suffix"
+        if age("${p.runtime}/watch-$suffix") < 15 {
+            watched.push(name.clone())
+            for log in report.logs {
+                if log.stack == name && log.host == host && log.logs.len() <= 64000 { put_text(tail, log.logs)? }
+            }
+        } else if age(tail) >= 22 { discard_file(tail) }
+    }
+    report.logs = []
+    put_text(path, std.json.encode(report))?
+    http.Response.json(200, WatchList { watch: watched })
+}
+
+priv fn live_read(p: Paths, host: str, name: str, logs: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, ReleaseNotes }
+    fails { OpsError }
+{
+    if HostTarget.from_name(host).is_none() || !safe_target(name) { fail invalid() }
+    let report = sample_at(p, host)
+    for st in report.stacks {
+        if st.name != name || st.host != host { continue }
+        if logs {
+            put_text("${p.runtime}/watch-$host-$name", "1")?
+            let path = "${p.runtime}/logs-$host-$name"
+            let lines = if age(path) < 22 { read_text(path)? } else { "Waiting for the next agent sample…" }
+            return http.Response.json(200, dockd_ui.LogsResponse {
+                queued: false, command_id: 0, host: host.clone(), stack: name.clone(), logs: lines,
+            })
+        }
+        let releases: Vec<dockd_ui.ReleaseInfo> = []
+        let seen: Set<str> = Set.new()
+        for svc in st.services {
+            if !svc.image.is_empty() && !seen.contains(svc.image) {
+                seen.insert(svc.image.clone())
+                if ReleaseNotes.latest_release(svc.image) is .Some(info) { releases.push(move info) }
+            }
+        }
+        return http.Response.json(200, dockd_ui.ReleasesResponse { host: host.clone(), stack: name.clone(), releases })
+    }
+    http.Response.error_json(404, "unknown", "Unknown stack")
+}
+
+priv fn sign_in_page() -> http.Response {
+    let page = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · dockd</title>
+<style>body{color-scheme:dark;background:#0f1012;color:#f4f4f5;display:grid;place-items:center;min-height:90vh;margin:0;font:15px system-ui}main{width:min(85%,320px)}h1{font-size:32px;letter-spacing:-1.5px}h1:before{content:"";display:inline-block;background:#ff8954;width:15px;height:22px;margin-right:10px;border-radius:4px}button{background:#ff8954;color:#111214;border:0;font:600 15px system-ui;border-radius:8px;padding:13px;width:100%;cursor:pointer}p{color:#bcbcc5;line-height:1.5}</style>
+<main><h1>dockd</h1><button data-register="Register your passkey" data-begin="/auth/begin" data-finish="/auth/finish">Sign in with a passkey</button><p role="status" data-registration-error="Registration failed. Generate a fresh link on Primary." data-login-error="Sign-in failed. Try your registered passkey again.">Private dashboard · Read only</p></main><script src="/login.js"></script></html>
+"#
+    http.Response.ok(page).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn serve_request(p: Paths, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ReleaseNotes }
+    fails { OpsError, std.sys.IoError }
+{
+    if (req.header("Host") ?? "") != p.authority { fail invalid() }
+    let id = req.route_id()
+    if id == 1 {
+        for h in all_hosts() {
+            let host = h.name()
+            let sample = sample_at(p, host)
+            if !sample.mount_ok || sample.error || sample.stacks.is_empty() || age("${p.runtime}/sample-$host") > 35 {
+                return http.Response.error_json(503, "degraded", "Waiting for healthy reports")
+            }
+        }
+        return http.Response.ok("ok")
+    }
+    if id == 2 || id == 3 || id == 4 {
+        let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+        if id == 2 { return report_route(p, req.param(0) ?? "", req.bearer() ?? "", body)? }
+        if body.len() > 65536 || (req.header("Origin") ?? "") != "https://${p.authority}" { fail invalid() }
+        if id == 3 { return begin_auth(p, body)? }
+        return finish_auth(p, body)?
+    }
+    if id == 5 { return handle_asset(p.assets, "login.js", "application/javascript") }
+    if id == 12 || id == 13 { fail invalid() }
+    if !authenticated(p, req.header("Cookie") ?? "") {
+        if id == 6 { return sign_in_page() }
+        return http.Response.error_json(401, "login", "Sign in again")
+    }
+    match id {
+        6 => {
+            let view = fleet(p)
+            http.Response.ok(dockd_ui.render_page_html(std.json.encode(view))).with_content_type("text/html; charset=utf-8")
+        }
+        7 => handle_asset(p.assets, "blood-dom.min.js", "application/javascript"),
+        8 => handle_asset(p.assets, "dockd-ui.wasm", "application/wasm"),
+        9 => http.Response.json(200, fleet(p)),
+        10 | 11 => live_read(p, req.param(0) ?? "", req.param(1) ?? "", id == 10)?,
+        _ => http.Response.error_json(404, "missing", "Unknown route"),
+    }
+}
+
+priv layer ObserverGateway(p: Paths): http.App
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ReleaseNotes }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Post, "/report/{host}", 2)?
+        b.add(.Post, "/auth/begin", 3)?
+        b.add(.Post, "/auth/finish", 4)?
+        b.add(.Get, "/login.js", 5)?
+        b.add(.Get, "/", 6)?
+        b.add(.Get, "/assets/blood-dom.min.js", 7)?
+        b.add(.Get, "/assets/dockd-ui.wasm", 8)?
+        b.add(.Get, "/api/overview", 9)?
+        b.add(.Get, "/api/logs/{host}/{stack}", 10)?
+        b.add(.Get, "/api/releases/{host}/{stack}", 11)?
+        b.add(.Post, "/api/action/{action}", 12)?
+        b.add(.Post, "/api/agent/poll/{host}", 13)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let response = try { serve_request(p, req)? } catch {
+            OpsError { .. } | std.sys.IoError { .. } => http.Response.error_json(403, "denied", "Request declined"),
+        }
+        response.with_header("Cache-Control", "no-store")
+            .with_header("Referrer-Policy", "no-referrer")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval' 'sha256-xTExX3kN9QCuMAIE1+TaalYnS0r1emcSHgX8d2/1B1A='; frame-ancestors 'none'; base-uri 'none'")
+    }
+}
+
+priv fn gateway(opts: CliOpts) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ReleaseNotes, std.sys.Env, std.sys.Net, std.sys.Poll }
+    fails { http.RouteConflict, std.sys.IoError }
+{
+    let p = paths(opts.assets_dir)
+    if opts.bind_arg != "loopback" || p.authority.is_empty() { return 2 }
+    let addr = http.LOOPBACK
+    provide { ObserverGateway(p) } {
+        http.serve_with(opts.port, http.ServeOptions { addr, config: http.Config { max_body: 2000000 } },
+            { _ => http.TickAction.Continue })?
+    }
+    0
+}

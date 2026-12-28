@@ -1,0 +1,198 @@
+namespace dockd
+
+// Public-only channel. Never consult local GitHub tokens for release discovery.
+priv fn update_repo(value: str) -> str fails { OpsError } {
+    let parts = value.split("/")
+    if parts.len() != 2 || !safe_target(parts[0]) || !safe_target(parts[1]) || value.len() > 140 { fail invalid() }
+    value.clone()
+}
+priv const BUNDLE: str = "dockd-linux-x86_64.tar.gz"
+priv const INSTALL: str = "/opt/dockd"
+priv const BUILD_VERSION: str = "v0.10.0"
+
+priv fn version_parts(tag: str) -> Vec<u64> fails { OpsError } {
+    if !tag.starts_with("v") || tag.len() > 64 { fail invalid() }
+    let fields = tag[1..tag.len()].clone().split(".")
+    if fields.len() != 3 { fail invalid() }
+    let numbers: Vec<u64> = []
+    for f in fields {
+        let n = try { std.num.parse_u64(f)? } catch { _ => fail invalid() }
+        if "$n" != f { fail invalid() }
+        numbers.push(n)
+    }
+    numbers
+}
+
+priv fn newer(candidate: str, installed: str) -> bool fails { OpsError } {
+    let a = version_parts(candidate)?
+    let b = version_parts(installed)?
+    for i in 0u64..3u64 {
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+priv fn is_public(metadata: str, repo: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(metadata))
+    (json_str_field(metadata, "full_name") ?? "") == repo &&
+        !(try { c.field("private")?.as_bool()? } catch { std.json.Bad { .. } => true })
+}
+priv fn stable_tag(raw: str) -> str fails { OpsError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let blocked = try { c.field("draft")?.as_bool()? || c.field("prerelease")?.as_bool()? } catch { _ => fail invalid() }
+    if blocked { fail invalid() }
+    let tag = json_str_field(raw, "tag_name") ?? ""
+    let _ = version_parts(tag)?
+    tag
+}
+
+priv fn public_fetch(url: str, path: str, cap: str) -> str needs { std.sys.Process } fails { OpsError } {
+    let args: Vec<str> = ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+        "--max-time", "60", "--max-filesize", cap.clone(), "-A", "dockd-public-updater"]
+    if !path.is_empty() { args.push("-o"); args.push(path.clone()) }
+    args.push(url.clone())
+    run_cmd("", "curl", args)?
+}
+
+priv fn latest_tag(repo: str) -> str needs { std.sys.Process } fails { OpsError } {
+    let api = "https://api.github.com/repos/$repo"
+    if !is_public(public_fetch(api, "", "1048576")?, repo) { fail invalid() }
+    stable_tag(public_fetch("$api/releases/latest", "", "2097152")?)?
+}
+
+priv fn checksum_matches(file: str, expected: str, actual: str) -> bool {
+    let fields = actual.trim().split(" ")
+    if fields.is_empty() || !is_nonce(fields[0]) { return false }
+    expected.trim() == "${fields[0]}  $file"
+}
+
+priv fn verified_bundle(tag: str, work: str, repo: str) needs { std.sys.Process } fails { OpsError } {
+    let _ = version_parts(tag)?
+    let url = "https://github.com/$repo/releases/download/$tag/$BUNDLE"
+    let _ = public_fetch(url, "$work/$BUNDLE", "83886080")?
+    let expected = public_fetch("$url.sha256", "", "512")?
+    let actual = run_cmd(work, "sha256sum", [BUNDLE])?
+    if !checksum_matches(BUNDLE, expected, actual) { fail OpsError { op: "self-update", detail: "checksum mismatch" } }
+    let _ = public_fetch("$url.json", "$work/provenance.json", "2097152")?
+    let _ = run_cmd(work, "gh", ["attestation", "verify", BUNDLE, "--bundle", "provenance.json",
+        "--repo", repo.clone(), "--source-ref", "refs/tags/$tag", "--deny-self-hosted-runners",
+        "--signer-workflow", "$repo/.github/workflows/linux.yml"])?
+}
+
+priv fn regular_member(listing: str) -> bool {
+    listing.trim().starts_with("-") && listing.trim().lines().len() == 1
+}
+
+priv fn stage_release(tag: str, work: str, dest: str) needs { std.sys.Process, std.sys.Fs } fails { OpsError } {
+    if path_exists(dest) { fail OpsError { op: "stage", detail: "candidate already exists, review before retry" } }
+    let files: Vec<str> = ["dockd", "assets/blood-dom.min.js", "assets/dockd-ui.wasm", "assets/login.js"]
+    let _ = run_cmd(work, "install", ["-d", "-m", "755", "release", "release/assets"])?
+    for file in files {
+        let listing = run_cmd(work, "tar", ["-tvzf", BUNDLE, "--", file.clone()])?
+        if !regular_member(listing) { fail invalid() }
+        let _ = run_cmd(work, "tar", ["--no-same-owner", "--no-same-permissions", "-xzf", BUNDLE, "-C", "release", "--", file.clone()])?
+        let _ = run_cmd(work, "chmod", [if file == "dockd" { "755" } else { "644" }, "release/$file"])?
+    }
+    if run_cmd(work, "$work/release/dockd", ["version"])?.trim() != tag { fail invalid() }
+    try { std.sys.Fs.rename("$work/release", dest)? } catch { _ => fail invalid() }
+}
+
+// Both pointers name immutable release directories on the same filesystem.
+// Persist intent before the single atomic rename so a killed run can recover.
+priv fn point_release(root: str, target: str) needs { std.sys.Fs, std.sys.Process } fails { OpsError } {
+    let _ = version_parts(target)?
+    if !path_exists("$root/releases/$target/dockd") { fail invalid() }
+    let tmp = "$root/next"
+    discard_file(tmp)
+    let _ = run_cmd("", "ln", ["-s", "releases/$target", tmp.clone()])?
+    try { std.sys.Fs.rename(tmp, "$root/current")? } catch { _ => fail invalid() }
+}
+
+priv fn restart_observer(manager: bool) needs { std.sys.Process, std.sys.Fs } fails { OpsError } {
+    discard_file("/run/dockd-sample/last-ok")
+    let args: Vec<str> = ["restart"]
+    if manager { args.push("dockd.service") }
+    args.push("dockd-sample.service")
+    let _ = run_cmd("", "systemctl", args)?
+}
+
+priv fn release_healthy() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let host = (read_text("/etc/dockd-domain") ?? "").trim()
+    if !valid_domain(host) { return false }
+    for _ in 0u64..36u64 {
+        if path_exists("/run/dockd-sample/last-ok") {
+            let status = run_cmd("", "curl", ["-q", "-fsS", "-m", "3", "https://$host/healthz"]) ?? ""
+            if status.trim() == "ok" { return true }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 3000000000 })
+    }
+    false
+}
+
+priv service ObserverUnits {
+    fn restart(manager: bool) fails { OpsError };
+    fn healthy() -> bool;
+}
+priv layer SystemdObserver: ObserverUnits needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn restart(manager: bool) fails { OpsError } { restart_observer(manager)? }
+    fn healthy() -> bool { release_healthy() }
+}
+
+priv fn restore_release(root: str, manager: bool) needs { std.sys.Fs, std.sys.Process, ObserverUnits } fails { OpsError } {
+    let fields = read_text("$root/pending")?.split(" ")
+    if fields.len() != 2 { fail invalid() }
+    let _ = version_parts(fields[1])?
+    point_release(root, fields[0])?
+    ObserverUnits.restart(manager)?
+    put_text("$root/failed-${fields[1]}", fields[0])?
+    consume("$root/pending")?
+}
+
+priv fn clear_work(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(dir)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("dockd: could not remove staging directory")
+    }
+}
+
+priv fn self_update(apply: bool) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, ObserverUnits }
+    fails { OpsError, std.sys.IoError }
+{
+    let root = INSTALL
+    let hostname = run_cmd("", "hostname", ["-s"])?.trim()
+    if HostTarget.from_name(hostname).is_none() { fail invalid() }
+    let manager = hostname == "primary"
+    if apply {
+        if !path_exists("/etc/dockd/public-updates") { fail OpsError { op: "self-update", detail: "public channel disabled" } }
+        if path_exists("$root/pending") {
+            restore_release(root, manager)?
+            return 1
+        }
+        if std.sys.Fs.read_link("$root/current")? != "releases/$BUILD_VERSION" { fail invalid() }
+    }
+    let repo = update_repo(read_text("/etc/dockd/update-repository")?.trim())?
+    let tag = latest_tag(repo)?
+    std.sys.Stdio.write_out("Installed $BUILD_VERSION · Latest $tag\n")?
+    if !newer(tag, BUILD_VERSION)? { return 0 }
+    if path_exists("$root/failed-$tag") { fail OpsError { op: "self-update", detail: "release quarantined" } }
+    let work = run_cmd("", "mktemp", ["-d", "$root/stage.XXXXXXXX"])?.trim()
+    defer clear_work(work)
+    verified_bundle(tag, work, repo)?
+    if !apply { return 0 }
+    stage_release(tag, work, "$root/releases/$tag")?
+    activate_release(root, BUILD_VERSION, tag, manager)?
+}
+
+priv fn activate_release(root: str, previous: str, tag: str, manager: bool) -> u8
+    needs { std.sys.Process, std.sys.Fs, ObserverUnits } fails { OpsError }
+{
+    put_text("$root/pending", "$previous $tag")?
+    let ok = try {
+        point_release(root, tag)?
+        ObserverUnits.restart(manager)?
+        ObserverUnits.healthy()
+    } catch { OpsError { .. } => false }
+    if ok { consume("$root/pending")?; return 0 }
+    restore_release(root, manager)?
+    fail OpsError { op: "self-update", detail: "failed health check, restored previous release" }
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=dockd outbound observer
+After=docker.service network-online.target
+
+[Service]
+RuntimeDirectory=dockd-sample
+StateDirectory=dockd-sample
+LoadCredential=key:/etc/dockd/%H
+ExecStart=/opt/dockd/current/dockd sample
+Restart=on-failure
+RestartSec=6
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryMax=512M
+TasksMax=160
+
+[Install]
+WantedBy=multi-user.target

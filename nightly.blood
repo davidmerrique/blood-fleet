@@ -1,0 +1,66 @@
+namespace dockd
+
+@derive(std.Json)
+priv struct Prediction {
+    day: str = "",
+    expected: Vec<str> = [],
+    unknown: Vec<str> = [],
+}
+
+priv fn compare_run(prediction: Prediction, today: str, actual: Vec<str>) -> str {
+    let changed = if actual.is_empty() { "no stacks" } else { std.text.join(actual, ", ") }
+    let note = "$today · Nightly updated $changed"
+    if today != prediction.day { return "$note · No pre-run sample" }
+    let diff: Vec<str> = []
+    for name in actual {
+        if !prediction.expected.contains(name) && !prediction.unknown.contains(name) { diff.push(name.clone()) }
+    }
+    for name in prediction.expected { if !actual.contains(name) { diff.push(name.clone()) } }
+    note.push(" · Differences ")
+    note.push(if diff.is_empty() { "none" } else { std.text.join(diff, ", ") })
+    if !prediction.unknown.is_empty() { note.push(" · Inconclusive ${std.text.join(prediction.unknown, ", ")}") }
+    note
+}
+
+priv fn nightly(p: Paths, stacks: Vec<dockd_ui.StackView>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { OpsError }
+{
+    let wall = run_cmd("", "date", ["+%F %H"])?.trim().split(" ")
+    if wall.len() != 2 { fail invalid() }
+    let day = wall[0]
+    let forecast = "${p.state}/prediction"
+    let result = "${p.state}/nightly"
+    let last = read_text(result) ?? "Awaiting the next nightly run"
+    if (std.num.parse_u64(wall[1]) ?? 24) < 3 {
+        let pred = Prediction { day: day.clone() }
+        for s in stacks {
+            if !s.auto_update { continue }
+            let changed = false
+            let unknown = false
+            for svc in s.services {
+                let text = svc.verdict
+                if text.starts_with("Update available") { changed = true }
+                else if !text.starts_with("Current") && !text.starts_with("Excluded") { unknown = true }
+            }
+            if changed { pred.expected.push(s.name.clone()) }
+            else if unknown { pred.unknown.push(s.name.clone()) }
+        }
+        let body = std.json.encode(pred)
+        if (read_text(forecast) ?? "") != body { put_text(forecast, body)? }
+    } else if !last.starts_with(day) && age("${p.runtime}/journal-check") >= 180 {
+        put_text("${p.runtime}/journal-check", day)?
+        let log = run_cmd("", "journalctl", ["-u", "stacks-update.service", "--since", day.clone(), "-o", "cat", "--no-pager"])?.lines()
+        let note = ""
+        for line in log {
+            if line.starts_with("stacks-update FAILED") { note = "$day · Nightly updater failed" }
+            if line.starts_with("updated: ") || line.starts_with("all opt-in stacks current") {
+                let actual: Vec<str> = if line.starts_with("updated: ") { line[9..line.len()].trim().split(" ") } else { [] }
+                let saved = std.json.decode<Prediction>(read_text(forecast) ?? "") ?? Prediction {}
+                note = compare_run(saved, day, actual)
+            }
+        }
+        if !note.is_empty() { put_text(result, note)?; return note }
+    }
+    last
+}

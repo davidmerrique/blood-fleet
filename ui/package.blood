@@ -1,0 +1,19 @@
+Package {
+    name: "dockd_ui"
+    version: "0.10.0"
+    entry: "dockd_ui.root"
+    deps: [
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                rev: "c5a040364734a80a847bca44cd63f6c66fcfdd15"
+                path: "pkg/web"
+            }
+            caps: []
+        }
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_*"] }
+}

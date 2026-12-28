@@ -1,0 +1,156 @@
+namespace dockd_ui
+
+// Shared wire DTOs compiled into BOTH the native `dockd` server/agent AND the `dockd-ui.wasm` browser island.
+
+@derive(Eq, Show, std.Json)
+pub struct ContainerSummary {
+    pub service: str,
+    pub name: str,
+    pub state: str,
+    pub metrics: str = "",
+    pub trend: str = "",
+    pub status: str,
+    pub image: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceDigest {
+    pub service: str,
+    pub image_ref: str,
+    pub repo_digest: str,
+    pub image_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RunRecord {
+    pub recorded_at_ns: i64,
+    pub host: str,
+    pub stack: str,
+    pub outcome: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentHeartbeat {
+    pub host: str,
+    pub seen_at_ns: i64,
+    pub status_json: str,
+    pub connection: str = "",
+    pub system: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentCommand {
+    pub id: i64,
+    pub created_at_ns: i64,
+    pub host: str,
+    pub action: str,
+    pub stack: str,
+    pub apply: bool,
+    pub status: str,
+    pub output: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleaseInfo {
+    pub image: str,
+    pub repo: str,
+    pub tag: str,
+    pub name: str,
+    pub url: str,
+    pub body: str,
+    pub published_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HealthResponse {
+    pub status: str,
+    pub version: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceView {
+    pub name: str,
+    pub image: str,
+    pub policy: str,
+    pub verdict: str = "",
+    pub comparison: str = "",
+    pub checked: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StackView {
+    pub host: str,
+    pub name: str,
+    pub compose_file: str,
+    pub auto_update: bool,
+    pub services: Vec<ServiceView>,
+    pub containers: Vec<ContainerSummary>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LintItemView {
+    pub host: str,
+    pub stack: str,
+    pub service: str,
+    pub rule: str,
+    pub severity: str,
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverviewResponse {
+    pub observe: bool = false,
+    pub live: bool = false,
+    pub nightly: str = "",
+    pub stacks: Vec<StackView>,
+    pub lint: Vec<LintItemView>,
+    pub heartbeats: Vec<AgentHeartbeat>,
+    pub recent_runs: Vec<RunRecord>,
+    pub recent_commands: Vec<AgentCommand>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HomepageStatsResponse {
+    pub total_stacks: u64,
+    pub total_services: u64,
+    pub lint_errors: u64,
+    pub lint_warnings: u64,
+    pub remote_agents_seen: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ActionRequest {
+    pub host: str,
+    pub stack: str = "",
+    pub apply: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ActionResponse {
+    pub queued: bool,
+    pub command_id: i64,
+    pub ok: bool,
+    pub summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogsResponse {
+    pub queued: bool,
+    pub command_id: i64,
+    pub host: str,
+    pub stack: str,
+    pub logs: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleasesResponse {
+    pub host: str,
+    pub stack: str,
+    pub releases: Vec<ReleaseInfo>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AckResponse {
+    pub ok: bool,
+}

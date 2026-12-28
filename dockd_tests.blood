@@ -1,0 +1,686 @@
+namespace dockd
+
+// ---------------------------------------------------------------------------
+// Unit tests: image classification, compose parsing, and house-style linting
+// ---------------------------------------------------------------------------
+
+test "image policy classification" {
+    assert classify_image("local/demo:dev") == .LocalOnly
+    assert !classify_image("local/demo:dev").allows_registry_pull()
+    assert classify_image("ghcr.io/linuxserver/grafana:latest") == .Floating
+    assert classify_image("pgvector/pgvector:pg16") == .MajorPinnedDb
+    assert classify_image("postgres:17-alpine") == .MajorPinnedDb
+    assert classify_image("valkey/valkey:9-alpine") == .MajorPinnedDb
+    assert classify_image("ghcr.io/foo/bar:1.2@sha256:abcdef") == .DigestPinned
+    assert classify_image("postgres:latest") == .Floating
+}
+
+test "unescaped compose var detection allows double-dollar healthchecks" {
+    assert !has_unescaped_compose_var(r#"pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}""#)
+    assert has_unescaped_compose_var(r#"image: ghcr.io/example/search:${APP_VERSION}"#)
+    assert !has_unescaped_compose_var("env_file:\n  - /etc/dockd/secrets/docs.env\n")
+}
+
+test "clean primary stack passes lint with zero findings" {
+    let raw = """
+name: docs
+services:
+  app:
+    image: ghcr.io/example/docs:latest
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - /etc/dockd/secrets/docs.env
+    volumes:
+      - /mnt/shared/assets:/assets:ro
+      - /srv/data/docs/app:/data
+    security_opt:
+      - no-new-privileges:true
+  postgres:
+    image: pgvector/pgvector:pg16
+    env_file:
+      - /etc/dockd/secrets/docs.env
+    volumes:
+      - /srv/data/docs/postgres:/var/lib/postgresql/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$$$${POSTGRES_USER}"']
+"""
+    let spec = parse_compose_stack(
+        .Primary,
+        "docs",
+        "compose.yaml",
+        raw,
+        StackFlags { auto_update: true, has_sibling_compose: false },
+    )?
+    assert spec.services.len() == 2
+    let findings = lint_stack(spec, raw)
+    assert findings.is_empty()
+}
+
+test "yaml anchor merge key resolves inherited image and security_opt" {
+    let raw = """
+name: portal
+x-common: &common
+  image: ghcr.io/example/portal:latest
+  security_opt:
+    - no-new-privileges:true
+services:
+  web:
+    <<: *common
+"""
+    let spec = parse_compose_stack(
+        .Primary,
+        "portal",
+        "compose.yaml",
+        raw,
+        StackFlags { auto_update: false, has_sibling_compose: false },
+    )?
+    assert spec.services.len() == 1
+    assert spec.services[0].image == "ghcr.io/example/portal:latest"
+    assert spec.services[0].has_no_new_privs
+    assert lint_stack(spec, raw).is_empty()
+}
+
+test "lint catches deployment pitfalls" {
+    let raw = """
+name: wrongname
+services:
+  app:
+    image: local/demo:abc123
+    ports:
+      - "0.0.0.0:9999:9999"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+      - ./config/settings.yaml:/app/settings.yaml:ro
+  db:
+    image: postgres:latest
+    security_opt:
+      - no-new-privileges:true
+"""
+    let spec = parse_compose_stack(
+        .Primary,
+        "demo",
+        "compose.yaml",
+        raw,
+        StackFlags { auto_update: true, has_sibling_compose: true },
+    )?
+    let findings = lint_stack(spec, raw)
+    let rules: Vec<str> = []
+    for f in findings {
+        rules.push(f.rule.clone())
+    }
+    assert rules.contains("no-sibling-compose")
+    assert rules.contains("name-matches-dir")
+    assert rules.contains("local-not-auto-updated")
+    assert rules.contains("secrets-in-etc")
+    assert rules.contains("data-outside-git")
+    assert rules.contains("allowed-host-ports")
+    assert rules.contains("no-new-privileges")
+    assert rules.contains("db-major-pin")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 unit tests: OCI ref parsing, Bearer auth, Retry-After, backoff
+// ---------------------------------------------------------------------------
+
+test "oci ref parsing normalizes registries and excludes local and digest pins" {
+    assert parse_oci_ref("local/demo:dev").is_none()
+    assert parse_oci_ref("docker.io/valkey/valkey:9@sha256:70739f").is_none()
+
+    assert parse_oci_ref("postgres:17-alpine") == .Some(OciRef {
+        registry: "registry-1.docker.io",
+        repo: "library/postgres",
+        tag: "17-alpine",
+    })
+    assert parse_oci_ref("pgvector/pgvector:pg16") == .Some(OciRef {
+        registry: "registry-1.docker.io",
+        repo: "pgvector/pgvector",
+        tag: "pg16",
+    })
+    assert parse_oci_ref("ghcr.io/linuxserver/grafana:latest") == .Some(OciRef {
+        registry: "ghcr.io",
+        repo: "linuxserver/grafana",
+        tag: "latest",
+    })
+}
+
+test "bearer challenge and retry-after parsing" {
+    let hdr = "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:linuxserver/grafana:pull\""
+    assert parse_bearer_challenge(hdr) == .Some(BearerChallenge {
+        realm: "https://ghcr.io/token",
+        service: "ghcr.io",
+        scope: "repository:linuxserver/grafana:pull",
+    })
+
+    assert parse_retry_after_ms("HTTP/2 429\r\nRetry-After: 45\r\n", "") == .Some(45000)
+    assert parse_retry_after_ms("", "error from registry: retry-after: 4200000µs, allowed: 44000/minute") == .Some(4200)
+    assert parse_retry_after_ms("", "retry-after: 500ms") == .Some(500)
+
+    assert compute_backoff_ms(0, .None) == 5000
+    assert compute_backoff_ms(1, .Some(30000)) == 30000
+    assert compute_backoff_ms(2, .Some(999999)) == 300000
+}
+
+test "rollback override renders pinned digests" {
+    let snaps: Vec<dockd_ui.ServiceDigest> = [
+        dockd_ui.ServiceDigest {
+            service: "grafana",
+            image_ref: "ghcr.io/linuxserver/grafana:latest",
+            repo_digest: "ghcr.io/linuxserver/grafana@sha256:aaa111",
+            image_id: "sha256:local1",
+        },
+    ]
+    let y = render_rollback_override(snaps)
+    assert y.contains("grafana:")
+    assert y.contains("image: ghcr.io/linuxserver/grafana@sha256:aaa111")
+}
+
+test "bsqlite journal round-trips snapshots and update runs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dockd-journal-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let db_path = tmp.join("journal.db")?
+        provide { std.sys.Clock.Fixed, BsqliteJournal(db_path) } {
+            let entries: Vec<dockd_ui.ServiceDigest> = [
+                dockd_ui.ServiceDigest {
+                    service: "grafana",
+                    image_ref: "ghcr.io/linuxserver/grafana:latest",
+                    repo_digest: "ghcr.io/linuxserver/grafana@sha256:abc123",
+                    image_id: "sha256:id1",
+                },
+                dockd_ui.ServiceDigest {
+                    service: "prometheus",
+                    image_ref: "ghcr.io/linuxserver/prometheus:latest",
+                    repo_digest: "ghcr.io/linuxserver/prometheus@sha256:def456",
+                    image_id: "sha256:id2",
+                },
+            ]
+            Journal.record_snapshot(.Primary, "metrics", entries)?
+            let got = Journal.latest_snapshot(.Primary, "metrics")?
+            assert got.len() == 2
+            assert got[1].service == "prometheus"
+            assert got[0].service == "grafana"
+            assert got[0].repo_digest == "ghcr.io/linuxserver/grafana@sha256:abc123"
+
+            Journal.record_run(.Primary, "metrics", "updated", "services: grafana")?
+            let runs = Journal.recent_runs(.Primary, 10)?
+            assert runs.len() == 1
+            assert runs[0].stack == "metrics"
+            assert runs[0].outcome == "updated"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capability-mocked fault-injection tests using Blood's `layer` + `provide`
+// ---------------------------------------------------------------------------
+
+priv layer MockRepoClean: RepoRead {
+    fn list_stack_dirs(_r: str, _h: HostTarget) -> Vec<str> fails { OpsError } { ["metrics", "proxy"] }
+    fn read_stack_compose(_r: str, _h: HostTarget, stack: str) -> (str, str, bool) fails { OpsError } {
+        let yaml_text = if stack == "proxy" {
+            "name: proxy\nservices:\n  proxy:\n    image: ghcr.io/example/proxy:latest\n    build: .\n"
+        } else {
+            "name: metrics\nservices:\n  grafana:\n    image: ghcr.io/linuxserver/grafana:latest\n"
+        }
+        ("compose.yaml", yaml_text, false)
+    }
+    fn read_auto_update_list(_r: str) -> Vec<str> fails { OpsError } { ["metrics"] }
+    fn git_status_porcelain(_r: str) -> str fails { OpsError } { "" }
+    fn git_fetch_origin(_r: str) fails { OpsError } {}
+    fn git_head(_r: str) -> str fails { OpsError } { "aaa111" }
+    fn git_origin_main(_r: str) -> str fails { OpsError } { "bbb222" }
+    fn git_incoming_commits(_r: str) -> Vec<str> fails { OpsError } { ["bbb222 update metrics and drop oldstack"] }
+    fn git_changed_stacks(_r: str, _h: HostTarget) -> Vec<str> fails { OpsError } { ["metrics", "proxy", "oldstack"] }
+    fn stack_compose_exists(_r: str, _h: HostTarget, stack: str) -> bool { stack != "oldstack" }
+}
+
+priv layer MockRepoDirty: RepoRead {
+    fn list_stack_dirs(_r: str, _h: HostTarget) -> Vec<str> fails { OpsError } { ["metrics"] }
+    fn read_stack_compose(_r: str, _h: HostTarget, _s: str) -> (str, str, bool) fails { OpsError } {
+        ("compose.yaml", "name: metrics\nservices: {}\n", false)
+    }
+    fn read_auto_update_list(_r: str) -> Vec<str> fails { OpsError } { [] }
+    fn git_status_porcelain(_r: str) -> str fails { OpsError } { " M stacks/metrics/compose.yaml\n" }
+    fn git_fetch_origin(_r: str) fails { OpsError } {}
+    fn git_head(_r: str) -> str fails { OpsError } { "aaa111" }
+    fn git_origin_main(_r: str) -> str fails { OpsError } { "bbb222" }
+    fn git_incoming_commits(_r: str) -> Vec<str> fails { OpsError } { ["bbb222 change"] }
+    fn git_changed_stacks(_r: str, _h: HostTarget) -> Vec<str> fails { OpsError } { ["metrics"] }
+    fn stack_compose_exists(_r: str, _h: HostTarget, _s: str) -> bool { true }
+}
+
+priv layer MountMissing: HostGuard {
+    fn is_mounted(_p: str) -> bool { false }
+}
+
+priv layer MountHealthy: HostGuard {
+    fn is_mounted(_p: str) -> bool { true }
+}
+
+priv layer ForbidExec: ComposeExec {
+    fn git_ff_only(_r: str) fails { OpsError } {
+        fail OpsError { op: "forbid", detail: "git_ff_only must not be called" }
+    }
+    fn compose_up(_d: str, _nb: bool) -> str fails { OpsError } {
+        fail OpsError { op: "forbid", detail: "compose_up must not be called" }
+    }
+    fn compose_config_images(_d: str) -> Vec<str> fails { OpsError } { [] }
+    fn compose_ps_images(_d: str) -> Vec<str> fails { OpsError } { [] }
+    fn compose_running_digests(_d: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+        [
+            dockd_ui.ServiceDigest {
+                service: "grafana",
+                image_ref: "ghcr.io/linuxserver/grafana:latest",
+                repo_digest: "ghcr.io/linuxserver/grafana@sha256:current111",
+                image_id: "sha256:local111",
+            },
+        ]
+    }
+    fn compose_pull_service(_d: str, _s: str) -> PullResult {
+        .Failed { detail: "compose_pull_service must not be called when already current" }
+    }
+    fn compose_rollback(_d: str, _f: str, _snaps: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } {
+        fail OpsError { op: "forbid", detail: "compose_rollback must not be called" }
+    }
+    fn compose_logs(_d: str, _tail: u64) -> str fails { OpsError } { "mock logs line 1" }
+    fn compose_ps_summary(_d: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } { [] }
+}
+
+priv layer FakeComposeExec: ComposeExec {
+    fn git_ff_only(_r: str) fails { OpsError } {}
+    fn compose_up(_d: str, _nb: bool) -> str fails { OpsError } { "ok" }
+    fn compose_config_images(_d: str) -> Vec<str> fails { OpsError } { ["img:1"] }
+    fn compose_ps_images(_d: str) -> Vec<str> fails { OpsError } { ["img:1"] }
+    fn compose_running_digests(_d: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+        [
+            dockd_ui.ServiceDigest {
+                service: "grafana",
+                image_ref: "ghcr.io/linuxserver/grafana:latest",
+                repo_digest: "ghcr.io/linuxserver/grafana@sha256:old111",
+                image_id: "sha256:local111",
+            },
+        ]
+    }
+    fn compose_pull_service(_d: str, _s: str) -> PullResult { .Pulled }
+    fn compose_rollback(_d: str, _f: str, _snaps: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } { "rolled back" }
+    fn compose_logs(_d: str, _tail: u64) -> str fails { OpsError } { "2026-12-27T00:00:00Z service healthy\n" }
+    fn compose_ps_summary(_d: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } {
+        [
+            dockd_ui.ContainerSummary {
+                service: "grafana",
+                name: "grafana",
+                state: "running",
+                status: "Up 3 days (healthy)",
+                image: "ghcr.io/linuxserver/grafana:latest",
+            },
+        ]
+    }
+}
+
+priv layer FailingUpComposeExec: ComposeExec {
+    fn git_ff_only(_r: str) fails { OpsError } {}
+    fn compose_up(_d: str, _nb: bool) -> str fails { OpsError } {
+        fail OpsError { op: "docker", detail: "container grafana is unhealthy" }
+    }
+    fn compose_config_images(_d: str) -> Vec<str> fails { OpsError } { [] }
+    fn compose_ps_images(_d: str) -> Vec<str> fails { OpsError } { [] }
+    fn compose_running_digests(_d: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+        [
+            dockd_ui.ServiceDigest {
+                service: "grafana",
+                image_ref: "ghcr.io/linuxserver/grafana:latest",
+                repo_digest: "ghcr.io/linuxserver/grafana@sha256:old111",
+                image_id: "sha256:local111",
+            },
+        ]
+    }
+    fn compose_pull_service(_d: str, _s: str) -> PullResult { .Pulled }
+    fn compose_rollback(_d: str, _f: str, _snaps: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } { "rolled back ok" }
+    fn compose_logs(_d: str, _tail: u64) -> str fails { OpsError } { "" }
+    fn compose_ps_summary(_d: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } { [] }
+}
+
+priv layer RegistryMatchesCurrent: RegistryCheck {
+    fn probe_manifest_digest(_oci: OciRef) -> DigestProbe {
+        .Digest { value: "sha256:current111" }
+    }
+}
+
+priv layer RegistryHasNewDigest: RegistryCheck {
+    fn probe_manifest_digest(_oci: OciRef) -> DigestProbe {
+        .Digest { value: "sha256:new999" }
+    }
+}
+
+priv layer RegistryAlwaysRateLimited: RegistryCheck {
+    fn probe_manifest_digest(_oci: OciRef) -> DigestProbe {
+        .RateLimited { retry_after_ms: 5000, detail: "allowed: 44000/minute" }
+    }
+}
+
+priv layer NullNotify: Notify {
+    fn alert(_t: str, _b: str) {}
+    fn kuma_push(_s: str, _m: str) {}
+}
+
+priv layer NullJournal: Journal {
+    fn record_snapshot(_h: HostTarget, _s: str, _e: Vec<dockd_ui.ServiceDigest>) fails { OpsError } {}
+    fn latest_snapshot(_h: HostTarget, _s: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+        [
+            dockd_ui.ServiceDigest {
+                service: "grafana",
+                image_ref: "ghcr.io/linuxserver/grafana:latest",
+                repo_digest: "ghcr.io/linuxserver/grafana@sha256:old111",
+                image_id: "sha256:local111",
+            },
+        ]
+    }
+    fn record_run(_h: HostTarget, _s: str, _o: str, _d: str) fails { OpsError } {}
+    fn recent_runs(_h: HostTarget, _l: u64) -> Vec<dockd_ui.RunRecord> fails { OpsError } { [] }
+}
+
+test "sync fails closed when /mnt/shared is unmounted" {
+    provide { MockRepoClean, MountMissing, ForbidExec, NullNotify } {
+        let res = reconcile_sync("/srv/compose", .Primary, true)?
+        assert res is .BlockedMount { mount_path: "/mnt/shared" }
+    }
+}
+
+test "sync blocks on dirty git tree without invoking compose or git merge" {
+    provide { MockRepoDirty, MountHealthy, ForbidExec, NullNotify } {
+        let res = reconcile_sync("/srv/compose", .Primary, true)?
+        assert res is .BlockedDirty { .. }
+    }
+}
+
+test "sync dry run never mutates even when mount is missing" {
+    provide { MockRepoClean, MountMissing, ForbidExec, NullNotify } {
+        let res = reconcile_sync("/srv/compose", .Primary, false)?
+        assert res is .DryRun { .. }
+    }
+}
+
+test "sync apply deploys changed stacks and safely skips removed stacks" {
+    provide { MockRepoClean, MountHealthy, FakeComposeExec, NullNotify } {
+        let res = reconcile_sync("/srv/compose", .Primary, true)?
+        match res {
+            .Applied { deployed, removed, .. } => {
+                assert deployed == ["metrics", "proxy"]
+                assert removed == ["oldstack"]
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "update skips pull and recreate when upstream digest matches running container" {
+    provide { MockRepoClean, MountHealthy, RegistryMatchesCurrent, ForbidExec, NullJournal, NullNotify, std.sys.Clock.Fixed } {
+        let rep = reconcile_update("/srv/compose", .Primary, .None, true)?
+        assert rep.blocked_mount.is_none()
+        assert rep.results.len() == 1
+        assert rep.results[0].status == .Current
+    }
+}
+
+test "update fails closed when mount is missing" {
+    provide { MockRepoClean, MountMissing, RegistryHasNewDigest, ForbidExec, NullJournal, NullNotify, std.sys.Clock.Fixed } {
+        let rep = reconcile_update("/srv/compose", .Primary, .None, true)?
+        assert rep.blocked_mount == .Some("/mnt/shared")
+        assert rep.results.is_empty()
+    }
+}
+
+test "update backs off cleanly on persistent GHCR 429 without invoking compose" {
+    provide { MockRepoClean, MountHealthy, RegistryAlwaysRateLimited, ForbidExec, NullJournal, NullNotify, std.sys.Clock.Fixed } {
+        let rep = reconcile_update("/srv/compose", .Primary, .None, true)?
+        assert rep.results.len() == 1
+        assert rep.results[0].status == .Failed
+        assert rep.results[0].detail.contains("rate limited")
+    }
+}
+
+test "update rolls back automatically when compose up fails healthcheck" {
+    provide { MockRepoClean, MountHealthy, RegistryHasNewDigest, FailingUpComposeExec, NullJournal, NullNotify, std.sys.Clock.Fixed } {
+        let rep = reconcile_update("/srv/compose", .Primary, .None, true)?
+        assert rep.results.len() == 1
+        assert rep.results[0].status == .RolledBack
+        assert rep.results[0].detail.contains("rolled back to saved digests")
+    }
+}
+
+test "manual rollback restores saved snapshot" {
+    provide { MockRepoClean, MountHealthy, FakeComposeExec, NullJournal, NullNotify } {
+        let dry = rollback_stack("/srv/compose", .Primary, "metrics", false)?
+        assert dry is .DryRun { .. }
+        let applied = rollback_stack("/srv/compose", .Primary, "metrics", true)?
+        assert applied is .Applied { .. }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formal state-machine model check via `pkg/verify`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ReconcileModel {}
+
+impl verify.Model<StackState, StackEvent> for ReconcileModel {
+    fn init(_m: ReconcileModel, mut out: Vec<StackState>) {
+        out.push(StackState.initial(InitialGuards { mount_ok: true, git_dirty: false }))
+        out.push(StackState.initial(InitialGuards { mount_ok: false, git_dirty: false }))
+        out.push(StackState.initial(InitialGuards { mount_ok: true, git_dirty: true }))
+    }
+
+    fn actions(_m: ReconcileModel, _s: StackState, mut out: Vec<StackEvent>) {
+        out.push(.BeginSync)
+        out.push(.FinishSync)
+        out.push(.BeginUpdate)
+        out.push(.RecordDigestAndApply)
+        out.push(.FinishUpdateOk)
+        out.push(.UpdateFailed)
+        out.push(.FinishRollback)
+        out.push(.MountLost)
+        out.push(.MountRestored)
+        out.push(.TreeDirtied)
+        out.push(.TreeCleaned)
+    }
+
+    fn step(_m: ReconcileModel, s: StackState, a: StackEvent) -> Option<StackState> {
+        step_stack(s, a)
+    }
+
+    fn check(_m: ReconcileModel, s: StackState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Mutual exclusion — at most one operation active at a time
+        if s.active_ops > 1 {
+            broken.push(verify.FailureId.invariant("reconcile", .Custom("mutual_exclusion_violated")))
+        }
+        // Invariant 2: Never actively syncing/updating while mount is missing
+        if !s.mount_ok && (s.phase is .Syncing || s.phase is .Updating) {
+            broken.push(verify.FailureId.invariant("reconcile", .Custom("mutating_without_mount")))
+        }
+        // Invariant 3: Never syncing with a dirty git working tree
+        if s.git_dirty && s.phase is .Syncing {
+            broken.push(verify.FailureId.invariant("reconcile", .Custom("syncing_dirty_tree")))
+        }
+        // Invariant 4: Rollback is only reachable when pre-update digests were recorded
+        if s.phase is .RollingBack && !s.has_saved_digest {
+            broken.push(verify.FailureId.invariant("reconcile", .Custom("rollback_without_digest")))
+        }
+    }
+}
+
+test "verify reconciler state machine invariants exhaustively" {
+    let sp = verify.spec<ReconcileModel, StackState, StackEvent>(ReconcileModel {})
+    let _space = sp.explore(.{})
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 tests: release notes, bsqlite AgentStore, outbound CT agent, Web UI
+// ---------------------------------------------------------------------------
+
+test "github repo mapping resolves deployment images cleanly" {
+    assert github_repo_from_image("local/demo:dev").is_none()
+    assert github_repo_from_image("ghcr.io/example/docs:latest") == .Some("example/docs")
+    assert github_repo_from_image("ghcr.io/example/search:v3") == .Some("example/search")
+    assert github_repo_from_image("ghcr.io/linuxserver/grafana:latest") == .Some("linuxserver/docker-grafana")
+    assert github_repo_from_image("ghcr.io/getarcaneapp/manager:latest") == .Some("getarcaneapp/arcane")
+    assert github_repo_from_image("pgvector/pgvector:12") == .Some("pgvector/pgvector")
+    assert github_repo_from_image("sissbruecker/linkding:latest") == .Some("sissbruecker/linkding")
+}
+
+test "bsqlite agent store persists heartbeats and command lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dockd-agent-store-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let db_path = tmp.join("journal.db")?
+        provide { std.sys.Clock.Fixed, BsqliteAgentStore(db_path) } {
+            AgentStore.upsert_heartbeat(.WorkerC, "{\"host\":\"worker-c\",\"mount_ok\":true}")?
+            let hbs = AgentStore.list_heartbeats()?
+            assert hbs.len() == 1
+            assert hbs[0].host == "worker-c"
+
+            let cid = AgentStore.enqueue_command(.WorkerC, "logs", "worker-c", false)?
+            assert cid > 0
+
+            let claimed = AgentStore.claim_next_command(.WorkerC)?
+            assert claimed is .Some(c) && c.id == cid && c.status == "running"
+
+            // Queue is now empty for WorkerC
+            assert AgentStore.claim_next_command(.WorkerC)?.is_none()
+
+            AgentStore.complete_command(cid, true, "worker-c ok")?
+            let done = AgentStore.get_command(cid)?
+            assert done is .Some(d) && d.status == "done" && d.output == "worker-c ok"
+        }
+    }
+}
+
+priv layer MockAgentTransportWithLogsCmd: AgentTransport {
+    fn send_heartbeat(_u: str, _t: str, _p: AgentHeartbeatPayload) fails { OpsError } {}
+    fn poll_command(_u: str, _t: str, host: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } {
+        .Some(dockd_ui.AgentCommand {
+            id: 42,
+            created_at_ns: 0,
+            host: host.name(),
+            action: "logs",
+            stack: "metrics",
+            apply: false,
+            status: "running",
+            output: "",
+        })
+    }
+    fn send_result(_u: str, _t: str, _r: AgentResultPayload) fails { OpsError } {}
+}
+
+test "outbound agent tick sends heartbeat, runs queued command, and posts result" {
+    provide {
+        MockRepoClean,
+        MountHealthy,
+        RegistryMatchesCurrent,
+        FakeComposeExec,
+        NullJournal,
+        NullNotify,
+        MockAgentTransportWithLogsCmd,
+        std.sys.Clock.Fixed,
+    } {
+        let cfg = AgentConfig {
+            manager_url: "https://dockd.example.org",
+            host: .WorkerC,
+            repo_root: "/srv/compose",
+            token: "secret",
+            poll_interval_s: 10,
+            once: true,
+        }
+        let summary = agent_tick(cfg)?
+        assert summary.stacks_reported == 2
+        assert summary.executed_command_id == .Some(42)
+        assert summary.command_ok
+    }
+}
+
+priv layer MockReleaseNotes: ReleaseNotes {
+    fn latest_release(image: str) -> Option<dockd_ui.ReleaseInfo> {
+        .Some(dockd_ui.ReleaseInfo {
+            image: image.clone(),
+            repo: "example/docs",
+            tag: "v1.2.3",
+            name: "v1.2.3",
+            url: "https://github.com/example/docs/releases/tag/v1.2.3",
+            body: "bug fixes",
+            published_at: "2026-12-27T00:00:00Z",
+        })
+    }
+}
+
+priv layer NullAgentStore: AgentStore {
+    fn upsert_heartbeat(_h: HostTarget, _j: str) fails { OpsError } {}
+    fn list_heartbeats() -> Vec<dockd_ui.AgentHeartbeat> fails { OpsError } { [] }
+    fn enqueue_command(_h: HostTarget, _a: str, _s: str, _ap: bool) -> i64 fails { OpsError } { 7 }
+    fn claim_next_command(_h: HostTarget) -> Option<dockd_ui.AgentCommand> fails { OpsError } { .None }
+    fn complete_command(_id: i64, _ok: bool, _out: str) fails { OpsError } {}
+    fn get_command(_id: i64) -> Option<dockd_ui.AgentCommand> fails { OpsError } { .None }
+    fn recent_commands(_l: u64) -> Vec<dockd_ui.AgentCommand> fails { OpsError } { [] }
+}
+
+test "manager app routes compile cleanly without conflicts and SSR omits YAML editor" {
+    let html = dockd_ui.render_page_html("")
+    assert html.contains("dockd")
+    assert html.contains("No stacks found in this checkout.")
+    assert html.contains("/assets/dockd-ui.wasm")
+    assert !html.contains("<textarea")
+
+    let cfg = ManagerConfig { repo_root: "/srv/compose", assets_dir: "assets", agent_token: "tok123" }
+    provide {
+        MockRepoClean,
+        MountHealthy,
+        RegistryMatchesCurrent,
+        FakeComposeExec,
+        NullJournal,
+        NullAgentStore,
+        MockReleaseNotes,
+        NullNotify,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+    } {
+        provide { DockdManagerApp(cfg) } {
+            let b = http.RouterBuilder.new()
+            http.App.routes(mut b)?
+            let router = b.compile()?
+            assert router.len() == 15
+        }
+    }
+}
+
+test "observer rejects commands, action routes and log requests" {
+    assert observer_route(ROUTE_UI)
+    assert observer_route(ROUTE_AGENT_HEARTBEAT)
+    assert observer_route(ROUTE_OVERVIEW)
+    assert !observer_route(ROUTE_ACTION_UPDATE)
+    assert !observer_route(ROUTE_ACTION_ROLLBACK)
+    assert !observer_route(ROUTE_ACTION_SYNC)
+    assert !observer_route(ROUTE_LOGS)
+    assert !observer_route(ROUTE_AGENT_POLL)
+    assert !observer_route(ROUTE_AGENT_RESULT)
+    assert !observer_route(999u32)
+}
+
+test "container samples belong to a host and stack even when stack names repeat" {
+    let payload = AgentHeartbeatPayload {
+        host: "worker-a", mount_ok: true,
+        stacks: [StackHeartbeatItem {
+            stack: "agents", compose_file: "compose.yaml",
+            containers: [dockd_ui.ContainerSummary {
+                service: "agent", name: "arcane-agent", state: "running", status: "Up", image: "agent:latest",
+            }],
+        }],
+    }
+    let samples: Vec<dockd_ui.AgentHeartbeat> = [dockd_ui.AgentHeartbeat { host: "worker-a", seen_at_ns: 42, status_json: std.json.encode(payload) }]
+    assert reported_containers(samples, "worker-a", "agents").len() == 1
+    assert reported_containers(samples, "worker-c", "agents").is_empty()
+    assert reported_containers(samples, "worker-a", "worker-a").is_empty()
+}

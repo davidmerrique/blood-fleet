@@ -1,0 +1,531 @@
+namespace dockd
+
+@derive(Eq, Show)
+pub struct OpsError {
+    pub op: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub enum PullResult {
+    Pulled,
+    RateLimited { retry_after_ms: u64, detail: str },
+    Failed { detail: str },
+}
+
+/// Read-only view over the deployment git checkout and Compose stack directories.
+/// Intentionally exposes ZERO write or delete operations so read-only views
+/// and linters structurally cannot modify Compose files or wipe host folders.
+pub service RepoRead {
+    fn list_stack_dirs(repo_root: str, host: HostTarget) -> Vec<str> fails { OpsError };
+    fn read_stack_compose(repo_root: str, host: HostTarget, stack: str) -> (str, str, bool) fails { OpsError };
+    fn read_auto_update_list(repo_root: str) -> Vec<str> fails { OpsError };
+    fn git_status_porcelain(repo_root: str) -> str fails { OpsError };
+    fn git_fetch_origin(repo_root: str) fails { OpsError };
+    fn git_head(repo_root: str) -> str fails { OpsError };
+    fn git_origin_main(repo_root: str) -> str fails { OpsError };
+    fn git_incoming_commits(repo_root: str) -> Vec<str> fails { OpsError };
+    fn git_changed_stacks(repo_root: str, host: HostTarget) -> Vec<str> fails { OpsError };
+    fn stack_compose_exists(repo_root: str, host: HostTarget, stack: str) -> bool;
+}
+
+/// Host safety check capability (mount health before any container mutation).
+pub service HostGuard {
+    fn is_mounted(mount_path: str) -> bool;
+}
+
+/// The ONLY capability allowed to mutate git state or running containers.
+/// Its live layer exclusively invokes real `git` and `docker compose` via `std.sys.Process`,
+/// making Dockhand-style inspect-and-rebuild bugs structurally impossible.
+pub service ComposeExec {
+    fn git_ff_only(repo_root: str) fails { OpsError };
+    fn compose_up(stack_dir: str, no_build: bool) -> str fails { OpsError };
+    fn compose_config_images(stack_dir: str) -> Vec<str> fails { OpsError };
+    fn compose_ps_images(stack_dir: str) -> Vec<str> fails { OpsError };
+    fn compose_running_digests(stack_dir: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError };
+    fn compose_pull_service(stack_dir: str, service: str) -> PullResult;
+    fn compose_rollback(stack_dir: str, compose_file: str, snapshots: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError };
+    fn compose_logs(stack_dir: str, tail: u64) -> str fails { OpsError };
+    fn compose_ps_summary(stack_dir: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError };
+}
+
+/// Quiet notification & heartbeat capability (Sidenote alert + Uptime Kuma push).
+pub service Notify {
+    fn alert(title: str, body: str);
+    fn kuma_push(status: str, msg: str);
+}
+
+// ---------------------------------------------------------------------------
+// Live host layers backed by std.sys.Fs and std.sys.Process
+// ---------------------------------------------------------------------------
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) ?? false
+}
+
+priv fn run_cmd(cwd: str, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { OpsError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail OpsError { op: program.clone(), detail: "spawn failed: $e" }
+    }
+    match out.status {
+        .Code { code: 0 } => out.stdout,
+        .Code { code } => {
+            let err = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+            fail OpsError { op: program.clone(), detail: "exit $code: $err" }
+        }
+        .Signal { number } => fail OpsError { op: program.clone(), detail: "killed by signal $number" },
+        .Unknown => fail OpsError { op: program.clone(), detail: "unknown exit status" },
+    }
+}
+
+priv fn non_empty_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+pub layer LiveRepoRead: RepoRead needs { std.sys.Fs, std.sys.Process } {
+    fn list_stack_dirs(repo_root: str, host: HostTarget) -> Vec<str> fails { OpsError } {
+        let base = std.path.join(repo_root, stack_subdir(repo_root, host))
+        if !path_exists(base) {
+            return []
+        }
+        let entries = try { std.sys.Fs.list(base)? } catch {
+            e => fail OpsError { op: "list_stack_dirs", detail: "$e" }
+        }
+        let names: Vec<str> = []
+        for entry in entries {
+            if entry.kind is .Dir && !entry.name.starts_with(".") && !entry.name.starts_with("_") {
+                let sdir = std.path.join(base, entry.name)
+                let c1 = std.path.join(sdir, "compose.yaml")
+                let c2 = std.path.join(sdir, "docker-compose.yml")
+                if path_exists(c1) || path_exists(c2) {
+                    names.push(entry.name.clone())
+                }
+            }
+        }
+        names.sort()
+        names
+    }
+
+    fn read_stack_compose(repo_root: str, host: HostTarget, stack: str) -> (str, str, bool) fails { OpsError } {
+        let base = std.path.join(repo_root, stack_subdir(repo_root, host))
+        let sdir = std.path.join(base, stack)
+        let c1 = std.path.join(sdir, "compose.yaml")
+        let c2 = std.path.join(sdir, "docker-compose.yml")
+        let has_c1 = path_exists(c1)
+        let has_c2 = path_exists(c2)
+        let sibling = has_c1 && has_c2
+        let chosen = if has_c1 {
+            c1
+        } else if has_c2 {
+            c2
+        } else {
+            fail OpsError { op: "read_stack_compose", detail: "no compose.yaml or docker-compose.yml in $sdir" }
+        }
+        let text = try { std.sys.Fs.read_text(chosen)? } catch {
+            std.sys.IoError { .. } => fail OpsError { op: "read_stack_compose", detail: "io error reading $chosen" },
+            std.Malformed { .. } => fail OpsError { op: "read_stack_compose", detail: "invalid utf-8 in $chosen" },
+        }
+        let fname = if has_c1 { "compose.yaml" } else { "docker-compose.yml" }
+        (fname, text, sibling)
+    }
+
+    fn read_auto_update_list(repo_root: str) -> Vec<str> fails { OpsError } {
+        let path = std.path.join(std.path.join(repo_root, "stacks"), "auto-update.txt")
+        if !path_exists(path) {
+            return []
+        }
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => fail OpsError { op: "read_auto_update_list", detail: "io error reading $path" },
+            std.Malformed { .. } => fail OpsError { op: "read_auto_update_list", detail: "invalid utf-8 in $path" },
+        }
+        let out: Vec<str> = []
+        for raw_line in text.lines() {
+            let stripped = try {
+                let idx = raw_line.find("#")?
+                raw_line[0..idx].trim()
+            } catch {
+                NotFound { .. } => raw_line.trim(),
+            }
+            if !stripped.is_empty() {
+                out.push(move stripped)
+            }
+        }
+        out
+    }
+
+    fn git_status_porcelain(repo_root: str) -> str fails { OpsError } {
+        run_cmd(repo_root, "git", ["status", "--porcelain"])?
+    }
+
+    fn git_fetch_origin(repo_root: str) fails { OpsError } {
+        let _ = run_cmd(repo_root, "git", ["fetch", "-q", "origin"])?
+    }
+
+    fn git_head(repo_root: str) -> str fails { OpsError } {
+        run_cmd(repo_root, "git", ["rev-parse", "HEAD"])?.trim()
+    }
+
+    fn git_origin_main(repo_root: str) -> str fails { OpsError } {
+        run_cmd(repo_root, "git", ["rev-parse", "origin/main"])?.trim()
+    }
+
+    fn git_incoming_commits(repo_root: str) -> Vec<str> fails { OpsError } {
+        let out = run_cmd(repo_root, "git", ["log", "--oneline", "HEAD..origin/main"])?
+        non_empty_lines(out)
+    }
+
+    fn git_changed_stacks(repo_root: str, host: HostTarget) -> Vec<str> fails { OpsError } {
+        let subdir = host.repo_subdir()
+        let prefix = "$subdir/"
+        let out = run_cmd(repo_root, "git", ["diff", "--name-only", "HEAD", "origin/main", "--", subdir.clone()])?
+        let seen: Set<str> = Set.new()
+        let stacks: Vec<str> = []
+        for line in out.lines() {
+            let t = line.trim()
+            if t.starts_with(prefix) {
+                let rest = t[prefix.len()..t.len()]
+                let maybe_name: Option<str> = try {
+                    let idx = rest.find("/")?
+                    .Some(rest[0..idx].clone())
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if maybe_name is .Some(stack_name) {
+                    if !stack_name.is_empty() && !seen.contains(stack_name) {
+                        seen.insert(stack_name.clone())
+                        stacks.push(move stack_name)
+                    }
+                }
+            }
+        }
+        stacks.sort()
+        stacks
+    }
+
+    fn stack_compose_exists(repo_root: str, host: HostTarget, stack: str) -> bool {
+        let sdir = std.path.join(std.path.join(repo_root, stack_subdir(repo_root, host)), stack)
+        path_exists(std.path.join(sdir, "compose.yaml"))
+            || path_exists(std.path.join(sdir, "docker-compose.yml"))
+    }
+}
+
+pub layer LiveHostGuard: HostGuard needs { std.sys.Fs, std.sys.Process } {
+    fn is_mounted(mount_path: str) -> bool {
+        if !path_exists(mount_path) {
+            return false
+        }
+        let cmd = std.sys.Command {
+            program: "findmnt",
+            args: ["-M", mount_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let res = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        res.status is .Code { code: 0 }
+    }
+}
+
+/// Builds a temporary Compose override YAML pinning each service to its recorded
+/// rollback image digest (`repo@sha256:...` if present, else `image_id`).
+pub fn render_rollback_override(snapshots: Vec<dockd_ui.ServiceDigest>) -> str {
+    let out = "services:\n"
+    for snap in snapshots {
+        let target = if !snap.repo_digest.is_empty() {
+            snap.repo_digest.clone()
+        } else if !snap.image_id.is_empty() {
+            snap.image_id.clone()
+        } else {
+            snap.image_ref.clone()
+        }
+        out.push("  ${snap.service}:\n")
+        out.push("    image: $target\n")
+    }
+    out
+}
+
+pub layer LiveComposeExec: ComposeExec needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn git_ff_only(repo_root: str) fails { OpsError } {
+        let _ = run_cmd(repo_root, "git", ["merge", "-q", "--ff-only", "origin/main"])?
+    }
+
+    fn compose_up(stack_dir: str, no_build: bool) -> str fails { OpsError } {
+        let args: Vec<str> = ["compose", "up", "-d", "--wait"]
+        if no_build {
+            args.push("--no-build")
+        }
+        run_cmd(stack_dir, "docker", args)?
+    }
+
+    fn compose_config_images(stack_dir: str) -> Vec<str> fails { OpsError } {
+        let out = run_cmd(stack_dir, "docker", ["compose", "config", "--images"])?
+        unique_sorted_lines(out)
+    }
+
+    fn compose_ps_images(stack_dir: str) -> Vec<str> fails { OpsError } {
+        let out = run_cmd(stack_dir, "docker", ["compose", "ps", "--format", "{{.Image}}"])?
+        unique_sorted_lines(out)
+    }
+
+    fn compose_running_digests(stack_dir: str) -> Vec<dockd_ui.ServiceDigest> fails { OpsError } {
+        let raw_ps = run_cmd(stack_dir, "docker", ["compose", "ps", "--format", "{{.Service}}\t{{.ID}}\t{{.Image}}"])?
+        let out: Vec<dockd_ui.ServiceDigest> = []
+        for line in raw_ps.lines() {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let parts = t.split("\t")
+            if parts.len() < 3 { continue }
+            let svc = parts[0].trim()
+            let cid = parts[1].trim()
+            let img_ref = parts[2].trim()
+            let img_id = run_cmd(stack_dir, "docker", ["inspect", "--format", "{{.Image}}", cid.clone()])?.trim()
+            let repo_digests_raw = run_cmd(
+                stack_dir,
+                "docker",
+                ["image", "inspect", "--format", "{{range .RepoDigests}}{{.}}\n{{end}}", img_id.clone()],
+            ) ?? ""
+            let repo_digest = first_non_empty_line(repo_digests_raw)
+            out.push(dockd_ui.ServiceDigest {
+                service: svc,
+                image_ref: img_ref,
+                repo_digest,
+                image_id: img_id,
+            })
+        }
+        out
+    }
+
+    fn compose_pull_service(stack_dir: str, service: str) -> PullResult {
+        let cmd = std.sys.Command {
+            program: "docker",
+            args: ["compose", "pull", "-q", service.clone()],
+            cwd: stack_dir.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            e => return .Failed { detail: "failed to spawn docker compose pull: $e" },
+        }
+        match out.status {
+            .Code { code: 0 } => .Pulled,
+            _ => {
+                let combined = "${out.stderr}\n${out.stdout}"
+                let lower = combined.trim()
+                if lower.contains("retry-after") || lower.contains("429") || lower.contains("toomanyrequests") || lower.contains("rate limit") {
+                    let ra = parse_retry_after_ms("", combined) ?? 15000
+                    .RateLimited { retry_after_ms: ra, detail: lower }
+                } else {
+                    .Failed { detail: lower }
+                }
+            }
+        }
+    }
+
+    fn compose_rollback(stack_dir: str, compose_file: str, snapshots: Vec<dockd_ui.ServiceDigest>) -> str fails { OpsError } {
+        let pid = std.sys.Process.pid()
+        let scratch = run_cmd("", "mktemp", ["-d"])?.trim()
+        defer remove_quiet(scratch)
+        let override_path = "$scratch/dockd-rollback-$pid.yaml"
+        let yaml_body = render_rollback_override(snapshots)
+        try { std.sys.write_text(override_path, yaml_body)? } catch {
+            e => fail OpsError { op: "compose_rollback", detail: "failed writing override $override_path: $e" }
+        }
+        defer remove_quiet(override_path)
+        let args: Vec<str> = [
+            "compose",
+            "-f",
+            compose_file.clone(),
+            "-f",
+            override_path.clone(),
+            "up",
+            "-d",
+            "--wait",
+            "--no-build",
+            "--pull", "never",
+        ]
+        run_cmd(stack_dir, "docker", args)?
+    }
+
+    fn compose_logs(stack_dir: str, tail: u64) -> str fails { OpsError } {
+        let n = if tail == 0 { 100 } else { tail }
+        run_cmd(stack_dir, "docker", ["compose", "logs", "--no-color", "--timestamps", "--tail", "$n"])?
+    }
+
+    fn compose_ps_summary(stack_dir: str) -> Vec<dockd_ui.ContainerSummary> fails { OpsError } {
+        let raw = run_cmd(
+            stack_dir,
+            "docker",
+            ["compose", "ps", "--all", "--format", "{{.Service}}\t{{.Name}}\t{{.State}}\t{{.Status}}\t{{.Image}}"],
+        )?
+        let out: Vec<dockd_ui.ContainerSummary> = []
+        for line in raw.lines() {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let parts = t.split("\t")
+            if parts.len() < 5 { fail OpsError { op: "inspect", detail: "invalid compose ps output" } }
+            out.push(dockd_ui.ContainerSummary {
+                service: parts[0].trim(),
+                name: parts[1].trim(),
+                state: parts[2].trim(),
+                status: parts[3].trim(),
+                image: parts[4].trim(),
+            })
+        }
+        out
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove(path)? } catch {
+        e => std.sys.Stdio.eprintln("dockd: could not remove temp file $path: $e"),
+    }
+}
+
+priv fn first_non_empty_line(raw: str) -> str {
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    ""
+}
+
+priv fn unique_sorted_lines(raw: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            seen.insert(t.clone())
+            out.push(move t)
+        }
+    }
+    out.sort()
+    out
+}
+
+@derive(std.Json)
+priv struct SidenotePayload {
+    pub body: str,
+    pub project: str,
+}
+
+priv fn read_env_value_from_file(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    if !path_exists(path) {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let prefix = "$key="
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with(prefix) {
+            let v = t[prefix.len()..t.len()].trim()
+            if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+                return .Some(v[1..(v.len() - 1)].clone())
+            }
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Live notification layer: sends Sidenote JSON pushes and Uptime Kuma push heartbeats
+/// via system `curl` (audited OS TLS), falling back cleanly to stderr when unconfigured.
+pub layer LiveNotify: Notify needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn alert(title: str, body: str) {
+        std.sys.Stdio.eprintln("[alert] $title\n$body")
+        let url_opt: Option<str> = match std.sys.Env.var("DOCKD_SIDENOTE_URL") {
+            .Some(u) if !u.is_empty() => .Some(u),
+            _ => read_env_value_from_file("/etc/dockd/notifications.env", "SIDENOTE_WEBHOOK_URL"),
+        }
+        let .Some(url) = url_opt else { return }
+        let full = "$title\n$body"
+        let clipped = if full.len() > 1500 {
+            let end = full.floor_char_boundary(1500)
+            full[0..end].clone()
+        } else {
+            full
+        }
+        let payload = std.json.encode(SidenotePayload { body: clipped, project: "Docker stacks" })
+        let cmd = std.sys.Command {
+            program: "curl",
+            args: ["-fsS", "-m", "20", "-H", "Content-Type: application/json", "-d", payload, url],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let res = try { std.sys.Process.run_status(cmd)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("dockd: Sidenote push spawn failed: $e")
+                return
+            }
+        }
+        if !(res.status is .Code { code: 0 }) {
+            std.sys.Stdio.eprintln("dockd: Sidenote push failed: ${res.stderr.trim()}")
+        }
+    }
+
+    fn kuma_push(status: str, msg: str) {
+        let url_opt: Option<str> = match std.sys.Env.var("DOCKD_KUMA_PUSH_URL") {
+            .Some(u) if !u.is_empty() => .Some(u),
+            _ => read_env_value_from_file("/etc/dockd/notifications.env", "KUMA_PUSH_URL"),
+        }
+        let .Some(url) = url_opt else { return }
+        let clipped = if msg.len() > 150 {
+            let end = msg.floor_char_boundary(150)
+            msg[0..end].clone()
+        } else {
+            msg.clone()
+        }
+        let cmd = std.sys.Command {
+            program: "curl",
+            args: [
+                "-fsS",
+                "-m",
+                "20",
+                "-G",
+                url,
+                "--data-urlencode",
+                "status=$status",
+                "--data-urlencode",
+                "msg=$clipped",
+            ],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let res = try { std.sys.Process.run_status(cmd)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("dockd: Kuma push spawn failed: $e")
+                return
+            }
+        }
+        if !(res.status is .Code { code: 0 }) {
+            std.sys.Stdio.eprintln("dockd: Kuma push failed: ${res.stderr.trim()}")
+        }
+    }
+}

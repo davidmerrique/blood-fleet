@@ -1,0 +1,59 @@
+namespace dockd
+
+priv fn send_sample(p: Paths, sample: Sample) -> WatchList
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OpsError }
+{
+    if p.authority.is_empty() { fail invalid() }
+    let file = "${p.runtime}/report.json"
+    let auth = "${p.runtime}/header"
+    put_text(file, std.json.encode(sample))?
+    defer discard_file(file)
+    let token = read_text("${p.keys}/key")?.trim()
+    if !is_nonce(token) { fail invalid() }
+    put_text(auth, "Authorization: Bearer $token\n")?
+    defer discard_file(auth)
+    let wire = run_cmd("", "curl", ["-q", "-fsS", "--max-time", "12", "--proto", "=https", "-H", "@$auth",
+        "-H", "Content-Type: application/json", "--data-binary", "@$file", "https://${p.authority}/report/${sample.host}"])?
+    let reply = try { std.json.decode<WatchList>(wire)? } catch { _ => fail invalid() }
+    if !sample.error && sample.mount_ok { put_text("${p.runtime}/last-ok", "ok")? }
+    reply
+}
+
+priv fn collector(opts: CliOpts) -> u8
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { OpsError, std.sys.IoError }
+{
+    let p = paths(opts.assets_dir)
+    if !opts.once && p.authority.is_empty() { return 2 }
+    let hostname = run_cmd("", "hostname", ["-s"])?.trim()
+    let .Some(h) = HostTarget.from_name(hostname) else { return 2 }
+    let root = if h is .Primary { opts.repo.clone() } else { "/opt" }
+    let state = Collector { probes: Map.new(), trends: Map.new() }
+    loop {
+        let sample = try { collect(mut state, p, h, root)? } catch {
+            OpsError { op, .. } => {
+                std.sys.Stdio.eprintln("dockd: inspection failed ($op)")
+                empty_sample(hostname)
+            }
+            ComposeError { stack, .. } => {
+                std.sys.Stdio.eprintln("dockd: invalid project $stack")
+                empty_sample(hostname)
+            }
+        }
+        if opts.once {
+            std.sys.Stdio.write_out(std.json.encode(sample))?
+            return if sample.error { 1 } else { 0 }
+        }
+        try {
+            state.watch = send_sample(p, sample)?.watch
+        } catch {
+            OpsError { op, .. } => {
+                state.watch = []
+                std.sys.Stdio.eprintln("dockd: report failed ($op)")
+            }
+        }
+        let delay: i64 = if state.watch.is_empty() { 8000000000 } else { 1000000000 }
+        std.sys.Clock.sleep(std.time.Duration { ns: delay })
+    }
+}

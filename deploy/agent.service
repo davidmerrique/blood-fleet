@@ -1,0 +1,16 @@
+[Unit]
+Description=dockd one-shot inventory for @HOST@
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/dockd report --host @HOST@
+StandardOutput=truncate:@ROOT@/report.json
+StandardError=journal
+TimeoutStartSec=60
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=256M
+TasksMax=64

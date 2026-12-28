@@ -1,0 +1,65 @@
+namespace dockd
+
+/// Enforce capability at process entry. Unknown or absent modes fail closed.
+pub fn permits(mode: str, verb: str) -> bool {
+    match verb {
+        "start" | "stop" | "restart" => mode == "operate" || mode == "manage",
+        "sync" | "update" | "rollback" | "manager" | "agent" | "coordinate" | "arcane" => mode == "manage",
+        _ => false,
+    }
+}
+
+pub fn safe_target(value: str) -> bool {
+    if value.is_empty() || value.starts_with("-") || value.starts_with(".") { return false }
+    for c in value.chars() {
+        if !(c >= 48u32 && c <= 57u32 || c >= 65u32 && c <= 90u32 || c >= 97u32 && c <= 122u32 ||
+             c == 45u32 || c == 95u32 || c == 46u32) { return false }
+    }
+    true
+}
+
+/// Operations are local to this Docker daemon. Resolve one declared service only.
+priv fn control(opts: CliOpts, host: HostTarget) -> u8
+    needs { RepoRead, HostGuard, std.sys.Process, std.sys.Stdio, Journal }
+    fails { OpsError, ComposeError, std.sys.IoError }
+{
+    let stack = opts.stack_arg ?? ""
+    let service = opts.positional
+    if !safe_target(stack) || !safe_target(service) { return 2 }
+    let (file, raw, sibling) = RepoRead.read_stack_compose(opts.repo, host, stack)?
+    if sibling { fail OpsError { op: "control", detail: "multiple Compose files" } }
+    let spec = parse_compose_stack(host, stack, file, raw, StackFlags { auto_update: false, has_sibling_compose: false })?
+    let found = false
+    for svc in spec.services {
+        if svc.name == service { found = true }
+    }
+    if !found { fail OpsError { op: "control", detail: "undeclared service" } }
+    let dir = std.path.join(std.path.join(opts.repo, stack_subdir(opts.repo, host)), stack)
+    let target = "${host.name()}/$stack/$service"
+    std.sys.Stdio.write_out("${opts.cmd} $target (apply=${opts.apply})\n")?
+    if !opts.apply { return 0 }
+    if host.required_mount() is .Some(path) {
+        if !HostGuard.is_mounted(path) { fail OpsError { op: "control", detail: "missing required mount" } }
+    }
+    let _ = run_cmd(dir, "docker", ["compose", "config", "-q"])?
+    Journal.record_run(host, stack, "requested", "${opts.cmd} $service")?
+    let _ = run_cmd(dir, "docker", ["compose", opts.cmd.clone(), "--", service.clone()])?
+    let running = run_cmd(dir, "docker", ["compose", "ps", "--status", "running", "--services", "--", service.clone()])?
+    if (running.trim() == service) == (opts.cmd == "stop") {
+        Journal.record_run(host, stack, "failed", "${opts.cmd} $service")?
+        fail OpsError { op: "control", detail: "unexpected service state after operation" }
+    }
+    Journal.record_run(host, stack, "verified", "${opts.cmd} $service")?
+    0
+}
+
+priv fn stack_subdir(root: str, host: HostTarget) -> str {
+    if root == "/opt" { "stacks" } else { host.repo_subdir() }
+}
+
+test "only the requested operational authority and a plain service name are accepted" {
+    assert !permits("observe", "restart") && !permits("operate", "update")
+    assert permits("operate", "stop") && permits("manage", "rollback")
+    assert !permits("manage", "prune") && !permits("", "start")
+    assert safe_target("demo-server") && !safe_target("../stacks") && !safe_target("--all")
+}

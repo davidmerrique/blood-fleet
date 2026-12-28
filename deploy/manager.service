@@ -1,0 +1,19 @@
+[Unit]
+Description=dockd temporary read-only manager
+After=docker.service
+
+[Service]
+Type=exec
+WorkingDirectory=@ROOT@
+EnvironmentFile=@ROOT@/manager.env
+ExecStart=@ROOT@/dockd observe --repo /srv/compose --assets @ROOT@/assets --db @ROOT@/trial.db --port 18781
+RuntimeMaxSec=10min
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=@ROOT@
+ProtectHome=yes
+TemporaryFileSystem=/tmp
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryMax=512M
+TasksMax=128

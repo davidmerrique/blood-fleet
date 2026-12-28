@@ -1,0 +1,80 @@
+name: Linux release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood and WebAssembly linker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y lld clang
+          mkdir -p "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl --fail --location --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+          echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood.tar.gz' | sha256sum -c -
+          tar xzf blood.tar.gz
+          ./blood --version
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Check, test, build and smoke test
+        run: |
+          blood pkg fetch
+          git diff --exit-code package.lock
+          blood check --frozen
+          blood lint --frozen
+          blood test --frozen
+          sh build.sh
+          git diff --exit-code package.lock
+          (
+            dir=$(mktemp -d)
+            DOCKD_AGENT_TOKEN=$(openssl rand -hex 32) ./dockd observe --repo "$dir" --db "$dir/trial.db" --port 18781 &
+            manager=$!
+            trap 'kill "$manager"; rm -rf "$dir"' EXIT
+            ./dockd verify
+          )
+          sh deploy/manage/retry.sh
+          sh deploy/rehearse.sh
+          sh deploy/package.sh
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$(./dockd version)" = "$GITHUB_REF_NAME"; fi
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dockd-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: dockd-linux-x86_64
+      - name: Attest stable public releases
+        if: github.event.repository.private == false
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dockd-linux-x86_64.tar.gz
+      - name: Attach public verification bundle
+        if: github.event.repository.private == false
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" dockd-linux-x86_64.tar.gz.json
+      - name: Publish the verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c dockd-linux-x86_64.tar.gz.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dockd-linux-x86_64.tar.gz*

@@ -1,0 +1,234 @@
+namespace dockd_ui
+
+priv fn timestamp(ns: i64) -> str {
+    let iso = std.time.format_rfc3339(std.time.Timestamp { ns })
+    let minute = iso[0..16].clone().replace("T", " ")
+    "$minute UTC"
+}
+
+priv fn draw_activity(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("history")
+        v.h1 { v => v.text("Recent activity") }
+        v.h2 { v => v.text("Last agent heartbeats") }
+        v.div { v =>
+            v.class("list")
+            if s.overview.heartbeats.is_empty() {
+                v.div { v => v.class("empty"); v.text("No agents have checked in yet.") }
+            }
+            for hb in s.overview.heartbeats {
+                v.div { v =>
+                    v.class("heartbeat")
+                    v.span { v => v.class("hostname ${hb.host}"); v.text(hb.host) }
+                    v.small { v => v.text(timestamp(hb.seen_at_ns)) }
+                }
+            }
+        }
+        v.h2 { v => v.text("Manager runs") }
+        v.div { v =>
+            v.class("list")
+            if s.overview.recent_runs.is_empty() {
+                v.div { v => v.class("empty"); v.text("No local runs recorded yet.") }
+            }
+            for run in s.overview.recent_runs {
+                v.details { v =>
+                    v.summary { v => v.text("${run.host} / ${run.stack} · ${run.outcome} · ${timestamp(run.recorded_at_ns)}") }
+                    v.pre { v => v.text(run.detail) }
+                }
+            }
+        }
+        v.h2 { v => v.text("Agent commands") }
+        v.div { v =>
+            v.class("list")
+            if s.overview.recent_commands.is_empty() {
+                v.div { v => v.class("empty"); v.text("No agent commands recorded yet.") }
+            }
+            for cmd in s.overview.recent_commands {
+                v.details { v =>
+                    v.summary { v =>
+                        let target = if cmd.stack.is_empty() { cmd.host.clone() } else { "${cmd.host} / ${cmd.stack}" }
+                        let mode = if cmd.apply || cmd.action == "logs" { "" } else { " (preview)" }
+                        v.text("#${cmd.id} · $target · ${cmd.action}$mode · ${cmd.status} · ${timestamp(cmd.created_at_ns)}")
+                    }
+                    v.pre { v => v.text(if cmd.output.is_empty() { "No output yet." } else { cmd.output }) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_dialog(s: State, mut v: web.View<Msg>) {
+    // Keep the native dialog mounted. The browser handles focus containment and restoration.
+    v.dialog { v =>
+        v.id("output")
+        v.attr("aria-labelledby", "dialog-title")
+        v.on_keydown(.DialogKey)
+        let confirming = !(s.confirm_kind is .None) && s.confirm_stack_idx < s.overview.stacks.len()
+        let update = s.confirm_kind is .Update
+        let action_label = if update { "Update" } else { "Roll back" }
+        v.class(if confirming { "confirm" } else { "result" })
+        v.div { v =>
+            v.class("dialog-head")
+            v.h2 { v =>
+                v.id("dialog-title")
+                v.text(if confirming { "$action_label stack?" } else { s.modal_title })
+            }
+            v.button { v =>
+                v.attr("aria-label", "Close")
+                v.attr("data-bw-dialog-close", "output")
+                v.on_click(.CloseModal)
+                icon("close", mut v)
+            }
+        }
+        if confirming {
+            let target = s.overview.stacks[s.confirm_stack_idx]
+            v.div { v =>
+                v.class("body")
+                v.strong { v => v.text("${target.host} / ${target.name}") }
+                v.el("p") { v =>
+                    v.text(if update { "Pull changed images and recreate affected containers. Services may briefly stop." } else { "Recreate containers with the last saved image digests. This won’t restore databases or volumes." })
+                }
+                v.div { v =>
+                    v.class("buttons")
+                    v.button { v =>
+                        v.class("btn")
+                        v.attr("data-bw-dialog-close", "output")
+                        v.on_click(.CancelConfirm)
+                        v.text("Cancel")
+                    }
+                    v.button { v =>
+                        v.class("btn primary")
+                        v.on_click(.ConfirmPending)
+                        v.text(action_label)
+                    }
+                }
+            }
+        } else if s.modal_open {
+            v.div { v =>
+                v.class("body")
+                v.attr("aria-live", "polite")
+                if !s.log_url.is_empty() {
+                    draw_logs(s, mut v)
+                } else if s.modal_releases.is_empty() {
+                    v.pre { v => v.text(s.modal_text) }
+                }
+                for rel in s.modal_releases {
+                    v.div { v =>
+                        v.class("release")
+                        v.strong { v => v.text(rel.repo) }
+                        v.a(rel.url) { v =>
+                            v.target_blank()
+                            v.rel("noreferrer")
+                            icon("tag", mut v)
+                            v.text(rel.tag)
+                        }
+                        if !rel.published_at.is_empty() { v.small { v => v.text(rel.published_at.split("T")[0]) } }
+                    }
+                    draw_notes(rel, mut v)
+                }
+            }
+        }
+    }
+}
+
+// A text-only preview of GitHub's Markdown excerpt. Never mount upstream HTML or images.
+priv fn draw_notes(rel: ReleaseInfo, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("notes")
+        let shown = false
+        let lines = rel.body.lines()
+        for n in 0..lines.len() {
+            let raw = lines[n]
+            // The manager caps excerpts at 1,200 bytes. Omit a partial final line when possible.
+            if n + 1u64 < lines.len() && lines[n + 1u64].trim() == "..." && shown { break }
+            let line = raw.trim()
+            if line.is_empty() || line == "---" || line.starts_with("<") || line.starts_with("![") { continue }
+            let text = line.split("<!--")[0].trim()
+            if text.starts_with("## ") || text.starts_with("### ") || text.starts_with("# ") {
+                v.h3 { v => v.text(text.replace("#", "").trim()) }
+            } else {
+                let bullet = text.starts_with("- ") || text.starts_with("* ")
+                let content = if bullet { text[2..text.len()].clone() } else { text.clone() }
+                v.el("p") { v =>
+                    if bullet { v.class("bullet") }
+                    let parts = content.split("**")
+                    for i in 0..parts.len() {
+                        if i % 2u64 == 1u64 {
+                            v.strong { v => v.text(parts[i]) }
+                        } else {
+                            v.text(parts[i])
+                        }
+                    }
+                }
+            }
+            shown = true
+        }
+        if !shown { v.el("p") { v => v.text("No text preview available.") } }
+        if !rel.url.is_empty() {
+            v.a(rel.url) { v =>
+                v.target_blank()
+                v.rel("noreferrer")
+                v.text("View full release on GitHub ↗")
+            }
+        }
+    }
+}
+
+priv fn draw_logs(s: State, mut v: web.View<Msg>) {
+    let body = ""
+    let needle = fold_ascii(s.log_query)
+    for line in s.modal_text.lines() {
+        if !s.log_service.is_empty() && !line.starts_with("${s.log_service} | ") { continue }
+        if needle.is_empty() || fold_ascii(line).contains(needle) {
+            body = "$body$line\n"
+        }
+    }
+    v.div { v =>
+        v.class("logbar")
+        v.input { v =>
+            v.class("search")
+            v.attr("type", "search")
+            v.attr("placeholder", "Search logs")
+            v.attr("aria-label", "Search logs")
+            v.value_prop(s.log_query)
+            v.on_input(.LogQuery)
+        }
+        v.button { v => v.class("btn"); v.on_click(.Pause); v.text(if s.paused { "Resume" } else { "Pause" }) }
+        v.button { v => v.class("btn"); v.client_copy(body, "Copied"); v.text("Copy") }
+    }
+    let services = s.overview.stacks[s.log_index].services
+    if services.len() > 1 {
+        v.div { v =>
+            v.class("logbar")
+            for i in 0..services.len() {
+                let name = services[i].name
+                v.button { v => v.class("btn"); pressed(s.log_service == name, mut v); v.on_click(.LogService(i)); v.text(name) }
+            }
+        }
+    }
+    v.pre { v => v.text(if body.is_empty() { "No matching lines" } else { body }) }
+}
+
+priv fn draw_updates(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("history")
+        v.h1 { v => v.text("Updates") }
+        v.el("p") { v => v.text(s.overview.nightly) }
+        for i in 0..s.overview.stacks.len() {
+            let st = s.overview.stacks[i]
+            v.div { v =>
+                v.class("audit")
+                v.strong { v => v.text("${st.host} / ${st.name}") }
+                action("Release notes", "tag", .ViewReleases(i), st.name, mut v)
+                for svc in st.services {
+                    v.small { v => v.text("${svc.name} · ${svc.image}") }
+                    v.em { v => v.text(svc.verdict) }
+                    if !svc.comparison.is_empty() {
+                        v.code { v => v.text(svc.comparison) }
+                    }
+                    v.small { v => v.text(svc.checked) }
+                }
+            }
+        }
+    }
+}

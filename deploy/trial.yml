@@ -1,0 +1,212 @@
+---
+# Run from the extracted release. Only the inventory aliases primary and hypervisor are used.
+- name: Exercise a temporary observer on Primary and one-shot CT agents via SSH
+  hosts: primary
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    bundle: "{{ playbook_dir }}/.."
+    guests:
+      - { id: "{{ worker_a_id }}", host: worker-a }
+      - { id: "{{ worker_b_id }}", host: worker-b }
+      - { id: "{{ worker_c_id }}", host: worker-c }
+  tasks:
+    - name: Require distinct numeric guest IDs from private inventory
+      ansible.builtin.assert:
+        that:
+          - item.id | string is match('^[1-9][0-9]{2,8}$')
+          - guests | map(attribute='id') | map('int') | unique | length == 3
+      loop: "{{ guests }}"
+    - name: Verify the extracted release before transfer
+      ansible.builtin.command: shasum -a 256 -c SHA256SUMS
+      args:
+        chdir: "{{ bundle }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      check_mode: false
+
+    - name: Check manager identity, port, mount and existing jobs
+      ansible.builtin.shell: |
+        set -eu
+        test "$(hostname -s)" = primary
+        test "$(uname -m)" = x86_64
+        test -d /srv/compose/stacks
+        test -z "$(ss -lntH 'sport = :18781')"
+        mountpoint -q /mnt/shared
+        systemctl is-active docker
+        docker ps -q --no-trunc | sort
+      changed_when: false
+      check_mode: false
+      register: before
+
+    - name: Check CT identities and Compose locations
+      delegate_to: hypervisor
+      ansible.builtin.shell: |
+        set -eu
+        test "$(hostname -s)" = hypervisor
+        test "$(pct exec {{ item.id }} -- hostname -s)" = {{ item.host }}
+        pct exec {{ item.id }} -- test -d /opt/stacks/{{ item.host }}
+        pct exec {{ item.id }} -- test -d /opt/stacks/agents
+        pct exec {{ item.id }} -- systemctl is-active docker
+      loop: "{{ guests }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Stage, check and always release temporary resources
+      when: not ansible_check_mode
+      block:
+        - name: Allocate private scratch directories on the two SSH hosts
+          ansible.builtin.tempfile:
+            state: directory
+            path: /var/tmp
+            prefix: dockd-trial-
+          delegate_to: "{{ item }}"
+          loop: [primary, hypervisor]
+          register: scratch
+
+        - name: Set unique runtime paths
+          ansible.builtin.set_fact:
+            root: "{{ scratch.results[0].path }}"
+            relay: "{{ scratch.results[1].path }}"
+            unit: "{{ scratch.results[0].path | basename }}.service"
+
+        - name: Stage the Linux executable on the two SSH hosts
+          ansible.builtin.copy:
+            src: "{{ bundle }}/dockd"
+            dest: "{{ item.path }}/dockd"
+            mode: '0700'
+          delegate_to: "{{ item.item }}"
+          loop: "{{ scratch.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+        - name: Stage local assets and checks
+          ansible.builtin.copy:
+            src: "{{ bundle }}/{{ item }}"
+            dest: "{{ root }}/{{ item | basename }}"
+            mode: '0600'
+          loop: [deploy/manager.service]
+
+        - name: Stage browser assets
+          ansible.builtin.copy:
+            src: "{{ bundle }}/assets/"
+            dest: "{{ root }}/assets/"
+            mode: '0600'
+            directory_mode: '0700'
+
+        - name: Stage one-shot unit template on Proxmox
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/agent.service"
+            dest: "{{ relay }}/agent.service"
+            mode: '0600'
+          delegate_to: hypervisor
+
+        - name: Run an isolated manager on loopback with a short lifetime
+          ansible.builtin.shell: |
+            set -eu
+            umask 077
+            cd {{ root | quote }}
+            token=$(openssl rand -hex 32)
+            printf 'DOCKD_AGENT_TOKEN=%s\n' "$token" > manager.env
+            printf 'Authorization: Bearer %s\n' "$token" > header
+            sed "s|@ROOT@|$PWD|g" manager.service > {{ unit }}
+            systemctl link --runtime "$PWD/{{ unit }}"
+            systemctl start {{ unit }}
+
+        - name: Check availability before collecting any samples
+          ansible.builtin.uri:
+            url: http://127.0.0.1:18781/healthz
+            use_proxy: false
+          register: health
+          until: health.status == 200
+          retries: 5
+          delay: 1
+
+        - name: Run each CT sampler once and return only its JSON over SSH
+          ansible.builtin.shell: |
+            set -eu
+            id={{ item.id }}
+            dir=$(pct exec "$id" -- mktemp -d /var/tmp/dockd-trial-XXXXXXXX)
+            case "$dir" in /var/tmp/dockd-trial-????????) ;; *) exit 1;; esac
+            unit=${dir##*/}.service
+            cleanup() {
+              pct exec "$id" -- systemctl stop "$unit" 2>/dev/null || true
+              pct exec "$id" -- systemctl reset-failed "$unit" 2>/dev/null || true
+              pct exec "$id" -- rm -f "/run/systemd/system/$unit" "$dir/report.json" "$dir/dockd" "$dir/$unit"
+              pct exec "$id" -- systemctl daemon-reload
+              pct exec "$id" -- rmdir "$dir"
+            }
+            trap cleanup EXIT
+            cd {{ relay | quote }}
+            sed "s|@ROOT@|$dir|g;s|@HOST@|{{ item.host }}|g" agent.service > "$unit"
+            pct push "$id" dockd "$dir/dockd" --perms 0700
+            pct push "$id" "$unit" "$dir/$unit" --perms 0600
+            pct exec "$id" -- systemctl link --runtime "$dir/$unit" >&2
+            pct exec "$id" -- systemctl start "$unit"
+            pct exec "$id" -- cat "$dir/report.json"
+          delegate_to: hypervisor
+          loop: "{{ guests }}"
+          register: samples
+          no_log: true
+
+        - name: Submit samples locally without putting authentication in process arguments
+          ansible.builtin.command:
+            argv:
+              - curl
+              - --noproxy
+              - '*'
+              - -fsS
+              - --max-time
+              - '15'
+              - -H
+              - "@{{ root }}/header"
+              - -H
+              - "Content-Type: application/json"
+              - --data-binary
+              - "@-"
+              - http://127.0.0.1:18781/api/agent/heartbeat
+            stdin: "{{ item.stdout }}"
+          loop: "{{ samples.results }}"
+          no_log: true
+
+        - name: Verify container coverage, observer UI, authentication and rejected operations
+          ansible.builtin.command: "{{ root }}/dockd verify live"
+          changed_when: false
+          register: verification
+
+        - ansible.builtin.debug:
+            var: verification.stdout_lines
+
+      always:
+        - name: Stop and unlink only this run's manager
+          ansible.builtin.shell: |
+            set -eu
+            if test -L /run/systemd/system/{{ unit }}; then
+              test "$(readlink /run/systemd/system/{{ unit }})" = "{{ root }}/{{ unit }}"
+              systemctl stop {{ unit }}
+              systemctl reset-failed {{ unit }} 2>/dev/null || true
+              rm -f /run/systemd/system/{{ unit }}
+              systemctl daemon-reload
+            fi
+            test -z "$(ss -lntH 'sport = :18781')"
+          when: unit is defined
+
+        - name: Release the scratch directories allocated by this run
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          delegate_to: "{{ item.item }}"
+          loop: "{{ scratch.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: item.path is defined and item.path is match('^/var/tmp/dockd-trial-[a-zA-Z0-9_-]+$')
+
+        - name: Verify the original running containers
+          ansible.builtin.shell: |
+            set -eu
+            systemctl is-active docker
+            docker ps -q --no-trunc | sort
+          register: after
+          failed_when: after.rc != 0 or after.stdout != before.stdout
+          changed_when: false

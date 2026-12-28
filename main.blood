@@ -1,0 +1,569 @@
+namespace dockd
+
+priv struct CliOpts {
+    pub cmd: str,
+    pub positional: str,
+    pub repo: str,
+    pub assets_dir: str,
+    pub host_arg: str,
+    pub stack_arg: Option<str>,
+    pub db_path: str,
+    pub manager_url: str,
+    pub bind_arg: str,
+    pub port: u16,
+    pub interval: u64,
+    pub limit: u64,
+    pub apply: bool,
+    pub once: bool,
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliOpts {
+    let cmd = if args.len() > 0 { args[0].clone() } else { "help" }
+    let positional = ""
+    let repo = "/srv/compose"
+    let assets_dir = "assets"
+    let host_arg = "all"
+    let stack_arg: Option<str> = .None
+    let db_path = "/var/lib/dockd/journal.db"
+    let manager_url = ""
+    let bind_arg = "loopback"
+    let port: u16 = if cmd == "gateway" { 18780 } else { 8780 }
+    let interval: u64 = 10
+    let limit: u64 = 20
+    let apply = false
+    let once = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" && i + 1 < args.len() {
+            repo = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--assets" && i + 1 < args.len() {
+            assets_dir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--host" && i + 1 < args.len() {
+            host_arg = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if (a == "--stack" || a == "--backup-id") && i + 1 < args.len() {
+            stack_arg = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--manager" && i + 1 < args.len() {
+            manager_url = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--bind" && i + 1 < args.len() {
+            bind_arg = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--port" && i + 1 < args.len() {
+            let parsed = std.num.parse_u64(args[i + 1]) ?? 8780
+            port = if parsed <= 65535 { parsed.to_u16() } else { 8780 }
+            i += 2
+            continue
+        }
+        if a == "--interval" && i + 1 < args.len() {
+            interval = std.num.parse_u64(args[i + 1]) ?? 10
+            i += 2
+            continue
+        }
+        if a == "--limit" && i + 1 < args.len() {
+            limit = std.num.parse_u64(args[i + 1]) ?? 20
+            i += 2
+            continue
+        }
+        if a == "--apply" {
+            apply = true
+            i += 1
+            continue
+        }
+        if a == "--once" {
+            once = true
+            i += 1
+            continue
+        }
+        if !a.starts_with("-") && positional.is_empty() {
+            positional = a.clone()
+        }
+        i += 1
+    }
+
+    CliOpts { cmd, positional, repo, assets_dir, host_arg, stack_arg, db_path, manager_url, bind_arg, port, interval, limit, apply, once }
+}
+
+priv fn resolve_hosts(host_arg: str) -> Option<Vec<HostTarget>> {
+    if host_arg == "all" {
+        return .Some(all_hosts())
+    }
+    match HostTarget.from_name(host_arg) {
+        .Some(h) => .Some([h]),
+        .None => .None,
+    }
+}
+
+priv fn usage() -> str {
+    """
+dockd v0.10.0 — single-binary Docker stack manager (Blood + blood-web SSR/WASM)
+
+Usage:
+  dockd gateway  [--bind loopback] [--port 18780] [--assets PATH]
+  dockd enroll   (issue a private single-use passkey link as the gateway user)
+  dockd version | verify [live]
+  dockd sample   [--once] (outbound collector or a single read-only sample)
+  dockd self-update [--apply] (public channel only)
+  dockd arcane [plan|retire|restore] [--backup-id ID --apply]
+  dockd coordinate sync|nightly [--apply]
+  dockd status   [--repo PATH] [--host primary|worker-a|worker-b|worker-c|all]
+  dockd lint     [--repo PATH] [--host primary|worker-a|worker-b|worker-c|all]
+  dockd start|stop|restart SERVICE --stack NAME --host HOST [--apply]
+  dockd check    [--repo PATH] [--host primary|worker-a|worker-b|worker-c]
+  dockd sync     [--repo PATH] [--host primary|worker-a|worker-b|worker-c] [--apply]
+  dockd update   [--repo PATH] [--host HOST] [--stack NAME] [--db PATH] [--apply]
+  dockd rollback <stack> [--repo PATH] [--host HOST] [--db PATH] [--apply]
+  dockd history  [--host HOST] [--db PATH] [--limit N]
+  dockd observe  [--repo PATH] [--assets PATH] [--db PATH] [--port 8780] (read-only, loopback)
+  dockd report   --host worker-a|worker-b|worker-c (read /opt/stacks and emit one heartbeat)
+  dockd manager  [--repo PATH] [--assets PATH] [--db PATH] [--port 8780] [--bind loopback]
+  dockd agent    --manager URL --host worker-a|worker-b|worker-c [--repo PATH] [--db PATH] [--interval 10] [--once]
+  dockd help
+
+Defaults:
+  --repo  /srv/compose
+  --host  all (for status/lint) or primary (for check/sync/update/rollback/history)
+  --db    /var/lib/dockd/journal.db
+
+Environment (optional):
+  DOCKD_AGENT_TOKEN    Shared Bearer token authenticating outbound CT agents
+  DOCKD_GHCR_TOKEN     GitHub PAT (read:packages) for authenticated ghcr.io & GitHub Releases
+  DOCKD_SIDENOTE_URL   Sidenote webhook URL (falls back to /etc/dockd/notifications.env)
+  DOCKD_KUMA_PUSH_URL  Uptime Kuma push URL (falls back to /etc/dockd/notifications.env)
+"""
+}
+
+priv fn run_status(repo: str, hosts: Vec<HostTarget>) -> u8
+    needs { RepoRead, std.sys.Stdio }
+    fails { std.sys.IoError, OpsError, ComposeError }
+{
+    let total_stacks: u64 = 0
+    let total_svcs: u64 = 0
+
+    for h in hosts {
+        let stacks = load_host_stacks(repo, h)?
+        let mount_note = match h.required_mount() {
+            .Some(m) => " (requires mount $m)",
+            .None => "",
+        }
+        std.sys.Stdio.write_out("== ${h.name()} [${h.repo_subdir()}]$mount_note ==\n")?
+        for item in stacks {
+            total_stacks += 1
+            let tier = if item.spec.auto_update { "auto  " } else { "manual" }
+            let n = item.spec.services.len()
+            total_svcs += n
+            std.sys.Stdio.write_out("  [$tier] ${item.spec.name} (${item.spec.compose_file}, $n svc)\n")?
+            for svc in item.spec.services {
+                let pol = svc.policy.label()
+                std.sys.Stdio.write_out("    - ${svc.name}: ${svc.image} [$pol]\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("Summary: $total_stacks stacks, $total_svcs services across ${hosts.len()} host(s)\n")?
+    0
+}
+
+priv fn run_lint(repo: str, hosts: Vec<HostTarget>) -> u8
+    needs { RepoRead, std.sys.Stdio }
+    fails { std.sys.IoError, OpsError, ComposeError }
+{
+    let findings = lint_hosts(repo, hosts)?
+    let errors: u64 = 0
+    let warns: u64 = 0
+
+    for f in findings {
+        let tag = match f.severity {
+            .Error => { errors += 1; "ERROR" }
+            .Warn => { warns += 1; "WARN " }
+        }
+        let target = if f.service.is_empty() {
+            "${f.host.name()}/${f.stack}"
+        } else {
+            "${f.host.name()}/${f.stack}/${f.service}"
+        }
+        std.sys.Stdio.write_out("[$tag] $target (${f.rule}): ${f.message}\n")?
+    }
+
+    if errors == 0 && warns == 0 {
+        std.sys.Stdio.write_out("OK: 0 errors, 0 warnings\n")?
+        0
+    } else {
+        std.sys.Stdio.write_out("Lint complete: $errors error(s), $warns warning(s)\n")?
+        if errors > 0 { 1 } else { 0 }
+    }
+}
+
+priv fn run_check(repo: str, host: HostTarget) -> u8
+    needs { RepoRead, ComposeExec, std.sys.Stdio }
+    fails { std.sys.IoError, OpsError }
+{
+    let report = check_host_drift(repo, host)?
+    let rc: u8 = 0
+    if report.git_dirty {
+        std.sys.Stdio.write_out("UNCOMMITTED:\n${report.dirty_summary}\n")?
+        rc = 1
+    }
+    for d in report.image_drift {
+        let exp = std.text.join(d.expected, ", ")
+        let got = std.text.join(d.running, ", ")
+        std.sys.Stdio.write_out("IMAGE DRIFT in ${d.stack}:\n  want: $exp\n  have: $got\n")?
+        rc = 1
+    }
+    if rc == 0 {
+        std.sys.Stdio.write_out("OK: working tree clean, all running images match compose on ${host.name()}\n")?
+    }
+    rc
+}
+
+priv fn run_sync(repo: str, host: HostTarget, apply: bool) -> u8
+    needs { RepoRead, HostGuard, ComposeExec, Notify, std.sys.Stdio }
+    fails { std.sys.IoError, OpsError, ComposeError }
+{
+    match reconcile_sync(repo, host, apply)? {
+        .UpToDate => {
+            std.sys.Stdio.write_out("Up to date.\n")?
+            0
+        }
+        .DryRun { commits, stacks } => {
+            std.sys.Stdio.write_out("Incoming commits:\n")?
+            for c in commits {
+                std.sys.Stdio.write_out("  $c\n")?
+            }
+            let list = if stacks.is_empty() { "none" } else { std.text.join(stacks, " ") }
+            std.sys.Stdio.write_out("Stacks to redeploy (${host.name()}): $list\n(dry run; re-run with --apply)\n")?
+            0
+        }
+        .BlockedMount { mount_path } => {
+            std.sys.Stdio.write_out("BLOCKED: required mount $mount_path is not mounted\n")?
+            1
+        }
+        .BlockedDirty { status, .. } => {
+            std.sys.Stdio.write_out("BLOCKED: dirty git working tree:\n$status\n")?
+            1
+        }
+        .Applied { deployed, removed, .. } => {
+            for s in deployed {
+                std.sys.Stdio.write_out("deployed: $s\n")?
+            }
+            for s in removed {
+                std.sys.Stdio.write_out("removed from repo (host dir preserved): $s\n")?
+            }
+            std.sys.Stdio.write_out("Done.\n")?
+            0
+        }
+    }
+}
+
+priv fn run_update(repo: str, host: HostTarget, target_stack: Option<str>, apply: bool) -> u8
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, Notify, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, OpsError, ComposeError }
+{
+    let report = reconcile_update(repo, host, target_stack, apply)?
+    if report.blocked_mount is .Some(m) {
+        std.sys.Stdio.write_out("BLOCKED: required mount $m is not mounted\n")?
+        return 1
+    }
+    let failed: u64 = 0
+    for r in report.results {
+        let label = match r.status {
+            .Current => "CURRENT "
+            .WouldUpdate => "UPDATE  "
+            .Updated => "UPDATED "
+            .RolledBack => { failed += 1; "ROLLBACK" }
+            .Failed => { failed += 1; "FAIL    " }
+            .Skipped => "SKIP    "
+        }
+        let svcs = if r.changed_services.is_empty() {
+            ""
+        } else {
+            let joined = std.text.join(r.changed_services, ", ")
+            " [$joined]"
+        }
+        std.sys.Stdio.write_out("[$label] ${r.stack}$svcs — ${r.detail}\n")?
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
+priv fn run_rollback(repo: str, host: HostTarget, stack_name: str, apply: bool) -> u8
+    needs { RepoRead, HostGuard, ComposeExec, Journal, Notify, std.sys.Stdio }
+    fails { std.sys.IoError, OpsError }
+{
+    match rollback_stack(repo, host, stack_name, apply)? {
+        .NoSnapshot => {
+            std.sys.Stdio.write_out("No saved rollback snapshot for ${host.name()}/$stack_name\n")?
+            1
+        }
+        .BlockedMount { mount_path } => {
+            std.sys.Stdio.write_out("BLOCKED: required mount $mount_path is not mounted\n")?
+            1
+        }
+        .DryRun { targets } => {
+            std.sys.Stdio.write_out("Rollback plan for ${host.name()}/$stack_name (dry run; re-run with --apply):\n")?
+            for t in targets {
+                let pin = if !t.repo_digest.is_empty() { t.repo_digest.clone() } else { t.image_id.clone() }
+                std.sys.Stdio.write_out("  - ${t.service} -> $pin\n")?
+            }
+            0
+        }
+        .Applied { targets } => {
+            std.sys.Stdio.write_out("Rolled back ${host.name()}/$stack_name (${targets.len()} service(s)):\n")?
+            for t in targets {
+                let pin = if !t.repo_digest.is_empty() { t.repo_digest.clone() } else { t.image_id.clone() }
+                std.sys.Stdio.write_out("  - ${t.service} -> $pin\n")?
+            }
+            0
+        }
+    }
+}
+
+priv fn run_history(host: HostTarget, limit: u64) -> u8
+    needs { Journal, std.sys.Stdio }
+    fails { std.sys.IoError, OpsError }
+{
+    let runs = Journal.recent_runs(host, limit)?
+    if runs.is_empty() {
+        std.sys.Stdio.write_out("No recorded runs for ${host.name()}\n")?
+        return 0
+    }
+    for r in runs {
+        std.sys.Stdio.write_out("${r.recorded_at_ns} [${r.outcome}] ${r.host}/${r.stack}: ${r.detail}\n")?
+    }
+    0
+}
+
+priv fn run_manager(opts: CliOpts) -> u8
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, AgentStore, ReleaseNotes, Notify, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let token = std.sys.Env.var("DOCKD_AGENT_TOKEN") ?? ""
+    let observe = opts.cmd == "observe"
+    if observe && (opts.bind_arg != "loopback" || token.is_empty() || opts.apply) {
+        std.sys.Stdio.eprintln("observe requires loopback, DOCKD_AGENT_TOKEN and no --apply")
+        return 2
+    }
+    let bind_addr = if opts.bind_arg == "any" { http.ANY_ADDR } else { http.LOOPBACK }
+    let label = if opts.bind_arg == "any" { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("dockd manager v0.10.0 listening on http://$label:${opts.port} (repo=${opts.repo}, assets=${opts.assets_dir})")
+    let mcfg = ManagerConfig { repo_root: opts.repo.clone(), assets_dir: opts.assets_dir.clone(), agent_token: token, observe }
+    provide { DockdManagerApp(mcfg) } {
+        http.serve_with(
+            opts.port,
+            http.ServeOptions { addr: bind_addr },
+            { _ => http.TickAction.Continue },
+        )?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        LiveRepoRead,
+        LiveHostGuard,
+        CurlRegistryCheck,
+        LiveComposeExec,
+        LiveNotify,
+        GithubReleaseNotes,
+        CurlAgentTransport,
+        SshCutover,
+    } {
+        let args = std.os.args()
+        let opts = parse_cli(args)
+        let mode = std.sys.Env.var("DOCKD_MODE") ?? "observe"
+        if ((opts.apply && opts.cmd != "self-update") || opts.cmd == "manager" || opts.cmd == "agent") && !permits(mode, opts.cmd) {
+            std.sys.Stdio.eprintln("dockd: operation denied by DOCKD_MODE")
+            return 2
+        }
+        if opts.cmd == "manager" && opts.bind_arg != "loopback" { return 2 }
+        if opts.apply && opts.stack_arg is .Some(stack) {
+            if !safe_target(stack) { return 2 }
+        }
+        if opts.apply && !opts.positional.is_empty() && !safe_target(opts.positional) { return 2 }
+
+        provide { BsqliteJournal(opts.db_path), BsqliteAgentStore(opts.db_path) } {
+            try {
+                match opts.cmd {
+                    "help" | "-h" | "--help" => {
+                        std.sys.Stdio.write_out(usage())?
+                        0
+                    }
+                    "status" => {
+                        let .Some(hosts) = resolve_hosts(opts.host_arg) else {
+                            std.sys.Stdio.eprintln("unknown host: ${opts.host_arg}")
+                            return 2
+                        }
+                        run_status(opts.repo, hosts)?
+                    }
+                    "lint" => {
+                        let .Some(hosts) = resolve_hosts(opts.host_arg) else {
+                            std.sys.Stdio.eprintln("unknown host: ${opts.host_arg}")
+                            return 2
+                        }
+                        run_lint(opts.repo, hosts)?
+                    }
+                    "check" => {
+                        let target_name = if opts.host_arg == "all" { "primary" } else { opts.host_arg }
+                        let .Some(host) = HostTarget.from_name(target_name) else {
+                            std.sys.Stdio.eprintln("unknown host: $target_name")
+                            return 2
+                        }
+                        run_check(opts.repo, host)?
+                    }
+                    "coordinate" => coordinate(opts)?,
+                    "start" | "stop" | "restart" => {
+                        let .Some(host) = HostTarget.from_name(opts.host_arg) else { return 2 }
+                        control(opts, host)?
+                    }
+                    "sync" => {
+                        let target_name = if opts.host_arg == "all" { "primary" } else { opts.host_arg }
+                        let .Some(host) = HostTarget.from_name(target_name) else {
+                            std.sys.Stdio.eprintln("unknown host: $target_name")
+                            return 2
+                        }
+                        run_sync(opts.repo, host, opts.apply)?
+                    }
+                    "update" => {
+                        let target_name = if opts.host_arg == "all" { "primary" } else { opts.host_arg }
+                        let .Some(host) = HostTarget.from_name(target_name) else {
+                            std.sys.Stdio.eprintln("unknown host: $target_name")
+                            return 2
+                        }
+                        run_update(opts.repo, host, opts.stack_arg, opts.apply)?
+                    }
+                    "rollback" => {
+                        let stack = if !opts.positional.is_empty() {
+                            opts.positional.clone()
+                        } else {
+                            opts.stack_arg ?? ""
+                        }
+                        if stack.is_empty() {
+                            std.sys.Stdio.eprintln("usage: dockd rollback <stack> [--repo PATH] [--host HOST] [--db PATH] [--apply]")
+                            return 2
+                        }
+                        let target_name = if opts.host_arg == "all" { "primary" } else { opts.host_arg }
+                        let .Some(host) = HostTarget.from_name(target_name) else {
+                            std.sys.Stdio.eprintln("unknown host: $target_name")
+                            return 2
+                        }
+                        run_rollback(opts.repo, host, stack, opts.apply)?
+                    }
+                    "history" => {
+                        let target_name = if opts.host_arg == "all" { "primary" } else { opts.host_arg }
+                        let .Some(host) = HostTarget.from_name(target_name) else {
+                            std.sys.Stdio.eprintln("unknown host: $target_name")
+                            return 2
+                        }
+                        run_history(host, opts.limit)?
+                    }
+                    "manager" | "observe" => run_manager(opts)?,
+                    "enroll" => enroll(paths(opts.assets_dir))?,
+                    "arcane" => {
+                        let action = if opts.positional.is_empty() { "plan" } else { opts.positional.clone() }
+                        arcane(action, "${seconds()}", opts.apply, opts.stack_arg ?? "")?
+                    }
+                    "verify" => verify_trial(opts.positional == "live")?,
+                    "version" => { std.sys.Stdio.write_out("$BUILD_VERSION\n")?; 0 }
+                    "self-update" => provide { SystemdObserver } { self_update(opts.apply)? },
+                    "sample" => collector(opts)?,
+                    "gateway" => gateway(opts)?,
+                    "page" => {
+                        std.sys.Stdio.write_out(dockd_ui.render_page_html(std.json.encode(dockd_ui.OverviewResponse {
+                            observe: true, live: true, stacks: [], lint: [], heartbeats: [], recent_runs: [], recent_commands: [],
+                        })))?
+                        0
+                    }
+                    "catalog" => {
+                        std.sys.Stdio.write_out(std.json.encode(build_overview(opts.repo, true)?))?
+                        0
+                    }
+                    "probe" => {
+                        let .Some(image) = opts.stack_arg else { return 2 }
+                        let answer = match probe_digest_with_backoff(image, 2) {
+                            .Digest { value } => value,
+                            .Skipped { reason } => reason,
+                            .RateLimited { detail, .. } | .Error { detail } => detail,
+                        }
+                        std.sys.Stdio.write_out(answer)?
+                        0
+                    }
+                    "release" => {
+                        let .Some(image) = opts.stack_arg else { return 2 }
+                        if ReleaseNotes.latest_release(image) is .Some(info) {
+                            std.sys.Stdio.write_out(std.json.encode(info))?
+                        }
+                        0
+                    }
+                    "report" => {
+                        let .Some(host) = HostTarget.from_name(opts.host_arg) else { return 2 }
+                        if host is .Primary || opts.apply { return 2 }
+                        let report = live_ct_report(host)?
+                        std.sys.Stdio.write_out(std.json.encode(report))?
+                        0
+                    }
+                    "agent" => {
+                        if opts.manager_url.is_empty() {
+                            std.sys.Stdio.eprintln("usage: dockd agent --manager URL --host worker-a|worker-b|worker-c [--once]")
+                            return 2
+                        }
+                        let .Some(host) = HostTarget.from_name(opts.host_arg) else {
+                            std.sys.Stdio.eprintln("agent requires --host worker-a|worker-b|worker-c (got: ${opts.host_arg})")
+                            return 2
+                        }
+                        let token = std.sys.Env.var("DOCKD_AGENT_TOKEN") ?? ""
+                        run_agent_loop(AgentConfig {
+                            manager_url: opts.manager_url.clone(),
+                            host,
+                            repo_root: opts.repo.clone(),
+                            token,
+                            poll_interval_s: opts.interval,
+                            once: opts.once,
+                        })
+                    }
+                    other => {
+                        std.sys.Stdio.eprintln("unknown command: $other\n${usage()}")
+                        2
+                    }
+                }
+            } catch {
+                OpsError { op, detail } => {
+                    std.sys.Stdio.eprintln("dockd error ($op): $detail")
+                    1
+                }
+                ComposeError { stack, message } => {
+                    std.sys.Stdio.eprintln("dockd compose error ($stack): $message")
+                    1
+                }
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("dockd io error")
+                    1
+                }
+                e => {
+                    std.sys.Stdio.eprintln("dockd route conflict: $e")
+                    1
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,470 @@
+namespace dockd
+
+// Route IDs for `DockdManagerApp`
+priv const ROUTE_UI: u32 = 1
+priv const ROUTE_ASSET_DOM_JS: u32 = 2
+priv const ROUTE_ASSET_WASM: u32 = 3
+priv const ROUTE_HEALTHZ: u32 = 4
+priv const ROUTE_OVERVIEW: u32 = 5
+priv const ROUTE_HOMEPAGE: u32 = 6
+priv const ROUTE_LOGS: u32 = 7
+priv const ROUTE_RELEASES: u32 = 8
+priv const ROUTE_ACTION_SYNC: u32 = 9
+priv const ROUTE_ACTION_UPDATE: u32 = 10
+priv const ROUTE_ACTION_ROLLBACK: u32 = 11
+priv const ROUTE_CMD_GET: u32 = 12
+priv const ROUTE_AGENT_HEARTBEAT: u32 = 13
+priv const ROUTE_AGENT_POLL: u32 = 14
+priv const ROUTE_AGENT_RESULT: u32 = 15
+
+@derive(Eq, Show)
+pub struct ManagerConfig {
+    pub repo_root: str,
+    pub assets_dir: str,
+    pub agent_token: str,
+    pub observe: bool = false,
+}
+
+priv fn check_agent_auth(req: http.Request, expected_token: str) -> bool {
+    if expected_token.is_empty() {
+        return false
+    }
+    match req.bearer() {
+        .Some(tok) => tok == expected_token,
+        .None => false,
+    }
+}
+
+// Use only the matching agent's last sample. Never invent running state from Git.
+priv fn reported_containers(heartbeats: Vec<dockd_ui.AgentHeartbeat>, host: str, stack: str) -> Vec<dockd_ui.ContainerSummary> {
+    for hb in heartbeats {
+        if hb.host != host { continue }
+        let report = try { std.json.decode<AgentHeartbeatPayload>(hb.status_json)? } catch {
+            std.json.Bad { .. } => continue,
+        }
+        if report.host != host { continue }
+        for item in report.stacks {
+            if item.stack == stack { return item.containers.clone() }
+        }
+    }
+    []
+}
+
+priv fn build_overview(repo_root: str, observe: bool) -> dockd_ui.OverviewResponse
+    needs { RepoRead, ComposeExec, Journal, AgentStore }
+    fails { OpsError, ComposeError }
+{
+    let heartbeats = AgentStore.list_heartbeats()?
+    let hosts = all_hosts()
+    let stack_views: Vec<dockd_ui.StackView> = []
+    let lint_views: Vec<dockd_ui.LintItemView> = []
+
+    for h in hosts {
+        let loaded = load_host_stacks(repo_root, h)?
+        let base = std.path.join(repo_root, h.repo_subdir())
+        for item in loaded {
+            let svcs: Vec<dockd_ui.ServiceView> = []
+            for s in item.spec.services {
+                svcs.push(dockd_ui.ServiceView {
+                    name: s.name.clone(),
+                    image: s.image.clone(),
+                    policy: s.policy.label(),
+                })
+            }
+            let ctrs = if h is .Primary {
+                let sdir = std.path.join(base, item.spec.name)
+                ComposeExec.compose_ps_summary(sdir)?
+            } else {
+                reported_containers(heartbeats, h.name(), item.spec.name)
+            }
+            stack_views.push(dockd_ui.StackView {
+                host: h.name(),
+                name: item.spec.name.clone(),
+                compose_file: item.spec.compose_file.clone(),
+                auto_update: item.spec.auto_update,
+                services: svcs,
+                containers: ctrs,
+            })
+            let findings = lint_stack(item.spec, item.raw_yaml)
+            for f in findings {
+                let sev = match f.severity {
+                    .Error => "error",
+                    .Warn => "warn",
+                }
+                lint_views.push(dockd_ui.LintItemView {
+                    host: f.host.name(),
+                    stack: f.stack.clone(),
+                    service: f.service.clone(),
+                    rule: f.rule.clone(),
+                    severity: sev,
+                    message: f.message.clone(),
+                })
+            }
+        }
+    }
+
+    let recent_runs = Journal.recent_runs(.Primary, 15)?
+    let recent_commands = AgentStore.recent_commands(15)?
+
+    dockd_ui.OverviewResponse {
+        observe,
+        stacks: stack_views,
+        lint: lint_views,
+        heartbeats,
+        recent_runs,
+        recent_commands,
+    }
+}
+
+priv fn handle_ssr_ui(repo_root: str, observe: bool) -> http.Response
+    needs { RepoRead, ComposeExec, Journal, AgentStore }
+{
+    try {
+        let ov = build_overview(repo_root, observe)?
+        let ov_json = std.json.encode(ov)
+        let html = dockd_ui.render_page_html(ov_json)
+        http.Response.ok(move html).with_content_type("text/html; charset=utf-8")
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+        ComposeError { stack, message } => http.Response.error_json(500, "compose_error", "$stack: $message"),
+    }
+}
+
+priv fn handle_asset(assets_dir: str, filename: str, content_type: str) -> http.Response
+    needs { std.sys.Fs }
+{
+    let path = std.path.join(assets_dir, filename)
+    try {
+        let data = std.sys.Fs.read(path)?
+        http.Response.bytes(200, move data)
+            .with_content_type(content_type)
+            .with_header("Cache-Control", "no-cache")
+    } catch {
+        std.sys.IoError { .. } => http.Response.error_json(404, "asset_missing", "missing asset $path (run ./build.sh)"),
+    }
+}
+
+priv fn handle_overview(repo_root: str, observe: bool) -> http.Response
+    needs { RepoRead, ComposeExec, Journal, AgentStore }
+{
+    try {
+        let ov = build_overview(repo_root, observe)?
+        http.Response.json(200, ov)
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+        ComposeError { stack, message } => http.Response.error_json(500, "compose_error", "$stack: $message"),
+    }
+}
+
+priv fn handle_homepage(repo_root: str, observe: bool) -> http.Response
+    needs { RepoRead, ComposeExec, Journal, AgentStore }
+{
+    try {
+        let ov = build_overview(repo_root, observe)?
+        let total_svcs: u64 = 0
+        for s in ov.stacks {
+            total_svcs += s.services.len()
+        }
+        let errs: u64 = 0
+        let warns: u64 = 0
+        for f in ov.lint {
+            if f.severity == "error" { errs += 1 } else { warns += 1 }
+        }
+        http.Response.json(200, dockd_ui.HomepageStatsResponse {
+            total_stacks: ov.stacks.len(),
+            total_services: total_svcs,
+            lint_errors: errs,
+            lint_warnings: warns,
+            remote_agents_seen: ov.heartbeats.len(),
+        })
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+        ComposeError { stack, message } => http.Response.error_json(500, "compose_error", "$stack: $message"),
+    }
+}
+
+priv fn handle_logs(repo_root: str, host_name: str, stack: str) -> http.Response
+    needs { ComposeExec, AgentStore }
+{
+    let .Some(host) = HostTarget.from_name(host_name) else {
+        return http.Response.error_json(400, "bad_host", "unknown host: $host_name")
+    }
+    if host is .Primary {
+        let sdir = std.path.join(std.path.join(repo_root, host.repo_subdir()), stack)
+        let res: Result<str, OpsError> = try ComposeExec.compose_logs(sdir, 120)
+        return match res {
+            .Ok(text) => http.Response.json(200, dockd_ui.LogsResponse {
+                queued: false,
+                command_id: 0,
+                host: host.name(),
+                stack: stack.clone(),
+                logs: text,
+            }),
+            .Err(e) => http.Response.error_json(500, e.op, e.detail),
+        }
+    }
+    let cid_res: Result<i64, OpsError> = try AgentStore.enqueue_command(host, "logs", stack, false)
+    match cid_res {
+        .Ok(cid) => http.Response.json(202, dockd_ui.LogsResponse {
+            queued: true,
+            command_id: cid,
+            host: host.name(),
+            stack: stack.clone(),
+            logs: "",
+        }),
+        .Err(e) => http.Response.error_json(500, e.op, e.detail),
+    }
+}
+
+priv fn handle_releases(repo_root: str, host_name: str, stack: str) -> http.Response
+    needs { RepoRead, ReleaseNotes }
+{
+    let .Some(host) = HostTarget.from_name(host_name) else {
+        return http.Response.error_json(400, "bad_host", "unknown host: $host_name")
+    }
+    try {
+        let (fname, raw, sibling) = RepoRead.read_stack_compose(repo_root, host, stack)?
+        let spec = parse_compose_stack(
+            host,
+            stack,
+            fname,
+            raw,
+            StackFlags { auto_update: false, has_sibling_compose: sibling },
+        )?
+        let seen: Set<str> = Set.new()
+        let out: Vec<dockd_ui.ReleaseInfo> = []
+        for svc in spec.services {
+            if !svc.image.is_empty() && !seen.contains(svc.image) {
+                seen.insert(svc.image.clone())
+                if ReleaseNotes.latest_release(svc.image) is .Some(info) {
+                    out.push(move info)
+                }
+            }
+        }
+        http.Response.json(200, dockd_ui.ReleasesResponse {
+            host: host.name(),
+            stack: stack.clone(),
+            releases: out,
+        })
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+        ComposeError { stack: st, message } => http.Response.error_json(500, "compose_error", "$st: $message"),
+    }
+}
+
+priv fn decode_action(req: http.Request) -> Option<dockd_ui.ActionRequest> {
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    try {
+        .Some(std.json.decode<dockd_ui.ActionRequest>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn handle_action(repo_root: str, action: str, req: http.Request) -> http.Response
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, AgentStore, Notify, std.sys.Clock }
+{
+    let .Some(body) = decode_action(req) else {
+        return http.Response.error_json(400, "bad_json", "expected JSON {host, stack?, apply?}")
+    }
+    if !body.stack.is_empty() && !safe_target(body.stack) {
+        return http.Response.error_json(400, "invalid_target", "invalid stack")
+    }
+    let .Some(host) = HostTarget.from_name(body.host) else {
+        return http.Response.error_json(400, "bad_host", "unknown host: ${body.host}")
+    }
+
+    // Remote CTs receive commands via the outbound agent queue (zero listening ports on CTs)
+    if !(host is .Primary) {
+        let res: Result<i64, OpsError> = try AgentStore.enqueue_command(host, action, body.stack, body.apply)
+        return match res {
+            .Ok(cid) => http.Response.json(202, dockd_ui.ActionResponse {
+                queued: true,
+                command_id: cid,
+                ok: true,
+                summary: "queued $action for ${host.name()} (command #$cid)",
+            }),
+            .Err(e) => http.Response.error_json(500, e.op, e.detail),
+        }
+    }
+
+    // Local primary execution directly through the verified engine
+    try {
+        match action {
+            "sync" => {
+                let out = reconcile_sync(repo_root, host, body.apply)?
+                http.Response.json(200, dockd_ui.ActionResponse {
+                    queued: false,
+                    command_id: 0,
+                    ok: !(out is .BlockedMount { .. } || out is .BlockedDirty { .. }),
+                    summary: "$out",
+                })
+            }
+            "update" => {
+                let target: Option<str> = if body.stack.is_empty() { .None } else { .Some(body.stack.clone()) }
+                let rep = reconcile_update(repo_root, host, target, body.apply)?
+                http.Response.json(200, dockd_ui.ActionResponse {
+                    queued: false,
+                    command_id: 0,
+                    ok: rep.blocked_mount.is_none(),
+                    summary: "$rep",
+                })
+            }
+            "rollback" => {
+                if body.stack.is_empty() {
+                    return http.Response.error_json(400, "missing_stack", "rollback requires stack")
+                }
+                let out = rollback_stack(repo_root, host, body.stack, body.apply)?
+                http.Response.json(200, dockd_ui.ActionResponse {
+                    queued: false,
+                    command_id: 0,
+                    ok: !(out is .NoSnapshot || out is .BlockedMount { .. }),
+                    summary: "$out",
+                })
+            }
+            other => http.Response.error_json(400, "bad_action", "unknown action: $other"),
+        }
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+        ComposeError { stack, message } => http.Response.error_json(500, "compose_error", "$stack: $message"),
+    }
+}
+
+priv fn handle_agent_heartbeat(req: http.Request, expected_token: str) -> http.Response
+    needs { AgentStore }
+{
+    if !check_agent_auth(req, expected_token) {
+        return http.Response.error_json(401, "unauthorized", "invalid agent bearer token")
+    }
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let payload: AgentHeartbeatPayload = try { std.json.decode<AgentHeartbeatPayload>(raw)? } catch {
+        e => return http.Response.error_json(400, "bad_json", "$e"),
+    }
+    let .Some(host) = HostTarget.from_name(payload.host) else {
+        return http.Response.error_json(400, "bad_host", "unknown host: ${payload.host}")
+    }
+    try {
+        AgentStore.upsert_heartbeat(host, raw)?
+        http.Response.json(200, dockd_ui.AckResponse { ok: true })
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+    }
+}
+
+priv fn handle_agent_poll(req: http.Request, expected_token: str, host_name: str) -> http.Response
+    needs { AgentStore }
+{
+    if !check_agent_auth(req, expected_token) {
+        return http.Response.error_json(401, "unauthorized", "invalid agent bearer token")
+    }
+    let .Some(host) = HostTarget.from_name(host_name) else {
+        return http.Response.error_json(400, "bad_host", "unknown host: $host_name")
+    }
+    try {
+        let cmd = AgentStore.claim_next_command(host)?
+        http.Response.json(200, AgentPollResponse {
+            has_command: cmd.is_some(),
+            command: cmd,
+        })
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+    }
+}
+
+priv fn handle_agent_result(req: http.Request, expected_token: str) -> http.Response
+    needs { AgentStore }
+{
+    if !check_agent_auth(req, expected_token) {
+        return http.Response.error_json(401, "unauthorized", "invalid agent bearer token")
+    }
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let payload: AgentResultPayload = try { std.json.decode<AgentResultPayload>(raw)? } catch {
+        e => return http.Response.error_json(400, "bad_json", "$e"),
+    }
+    try {
+        AgentStore.complete_command(payload.id, payload.ok, payload.output)?
+        http.Response.json(200, dockd_ui.AckResponse { ok: true })
+    } catch {
+        OpsError { op, detail } => http.Response.error_json(500, op, detail),
+    }
+}
+
+// Positive allowlist. Future routes are disabled in the trial until reviewed.
+priv fn observer_route(id: u32) -> bool {
+    id == ROUTE_UI || id == ROUTE_ASSET_DOM_JS || id == ROUTE_ASSET_WASM ||
+    id == ROUTE_HEALTHZ || id == ROUTE_OVERVIEW || id == ROUTE_HOMEPAGE ||
+    id == ROUTE_AGENT_HEARTBEAT
+}
+
+pub layer DockdManagerApp(cfg: ManagerConfig): http.App
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, AgentStore, ReleaseNotes, Notify, std.sys.Clock, std.sys.Fs }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_UI)?
+        b.add(.Get, "/assets/blood-dom.min.js", ROUTE_ASSET_DOM_JS)?
+        b.add(.Get, "/assets/dockd-ui.wasm", ROUTE_ASSET_WASM)?
+        b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+        b.add(.Get, "/api/overview", ROUTE_OVERVIEW)?
+        b.add(.Get, "/api/homepage", ROUTE_HOMEPAGE)?
+        b.add(.Get, "/api/logs/{host}/{stack}", ROUTE_LOGS)?
+        b.add(.Get, "/api/releases/{host}/{stack}", ROUTE_RELEASES)?
+        b.add(.Post, "/api/action/sync", ROUTE_ACTION_SYNC)?
+        b.add(.Post, "/api/action/update", ROUTE_ACTION_UPDATE)?
+        b.add(.Post, "/api/action/rollback", ROUTE_ACTION_ROLLBACK)?
+        b.add(.Get, "/api/commands/{id}", ROUTE_CMD_GET)?
+        b.add(.Post, "/api/agent/heartbeat", ROUTE_AGENT_HEARTBEAT)?
+        b.add(.Post, "/api/agent/poll/{host}", ROUTE_AGENT_POLL)?
+        b.add(.Post, "/api/agent/result", ROUTE_AGENT_RESULT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if cfg.observe && !observer_route(req.route_id()) {
+            return http.Response.error_json(403, "read_only", "Observation mode")
+        }
+        match req.route_id() {
+            ROUTE_UI => handle_ssr_ui(cfg.repo_root, cfg.observe),
+            ROUTE_ASSET_DOM_JS => handle_asset(cfg.assets_dir, "blood-dom.min.js", "application/javascript; charset=utf-8"),
+            ROUTE_ASSET_WASM => handle_asset(cfg.assets_dir, "dockd-ui.wasm", "application/wasm"),
+            ROUTE_HEALTHZ => http.Response.json(200, dockd_ui.HealthResponse { status: "ok", version: "0.10.0" }),
+            ROUTE_OVERVIEW => handle_overview(cfg.repo_root, cfg.observe),
+            ROUTE_HOMEPAGE => handle_homepage(cfg.repo_root, cfg.observe),
+            ROUTE_LOGS => {
+                let host = req.param(0) ?? ""
+                let stack = req.param(1) ?? ""
+                handle_logs(cfg.repo_root, host, stack)
+            }
+            ROUTE_RELEASES => {
+                let host = req.param(0) ?? ""
+                let stack = req.param(1) ?? ""
+                handle_releases(cfg.repo_root, host, stack)
+            }
+            ROUTE_ACTION_SYNC => handle_action(cfg.repo_root, "sync", req),
+            ROUTE_ACTION_UPDATE => handle_action(cfg.repo_root, "update", req),
+            ROUTE_ACTION_ROLLBACK => handle_action(cfg.repo_root, "rollback", req),
+            ROUTE_CMD_GET => {
+                let id_str = req.param(0) ?? ""
+                let id_opt: Option<i64> = try { .Some(std.num.parse_i64(id_str)?) } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None,
+                }
+                let .Some(cid) = id_opt else {
+                    return http.Response.error_json(400, "bad_id", "invalid command id")
+                }
+                try {
+                    match AgentStore.get_command(cid)? {
+                        .Some(cmd) => http.Response.json(200, cmd),
+                        .None => http.Response.error_json(404, "not_found", "command #$cid not found"),
+                    }
+                } catch {
+                    OpsError { op, detail } => http.Response.error_json(500, op, detail),
+                }
+            }
+            ROUTE_AGENT_HEARTBEAT => handle_agent_heartbeat(req, cfg.agent_token),
+            ROUTE_AGENT_POLL => {
+                let host = req.param(0) ?? ""
+                handle_agent_poll(req, cfg.agent_token, host)
+            }
+            ROUTE_AGENT_RESULT => handle_agent_result(req, cfg.agent_token),
+            _ => http.Response.error_json(404, "not_found", "route not found"),
+        }
+    }
+}

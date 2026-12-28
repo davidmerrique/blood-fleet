@@ -1,0 +1,128 @@
+namespace dockd
+
+/// Maps a container image reference to its upstream GitHub `owner/repo` slug when known.
+pub fn github_repo_from_image(image: str) -> Option<str> {
+    if classify_image(image) is .LocalOnly {
+        return .None
+    }
+    let repo_part = image_repo_part(image.trim())
+    if repo_part.starts_with("ghcr.io/") {
+        let rest = repo_part[8..repo_part.len()].clone()
+        // Special cases where image path differs slightly from GitHub repo
+        if rest.starts_with("immich-app/immich-") {
+            return .Some("immich-app/immich")
+        }
+        if rest.starts_with("getarcaneapp/") {
+            return .Some("getarcaneapp/arcane")
+        }
+        if rest.starts_with("linuxserver/") {
+            let pkg = rest[12..rest.len()].clone()
+            return .Some("linuxserver/docker-$pkg")
+        }
+        let parts = rest.split("/")
+        if parts.len() >= 2 {
+            return .Some("${parts[0]}/${parts[1]}")
+        }
+        return .None
+    }
+    if repo_part == "jellyfin/jellyfin" || repo_part == "docker.io/jellyfin/jellyfin" {
+        return .Some("jellyfin/jellyfin")
+    }
+    if repo_part == "sissbruecker/linkding" || repo_part == "docker.io/sissbruecker/linkding" {
+        return .Some("sissbruecker/linkding")
+    }
+    if repo_part == "cloudflare/cloudflared" || repo_part == "docker.io/cloudflare/cloudflared" {
+        return .Some("cloudflare/cloudflared")
+    }
+    if repo_part == "pgvector/pgvector" || repo_part == "docker.io/pgvector/pgvector" {
+        return .Some("pgvector/pgvector")
+    }
+    if repo_part == "tecnativa/docker-socket-proxy" {
+        return .Some("Tecnativa/docker-socket-proxy")
+    }
+    .None
+}
+
+/// Capability for fetching upstream release notes (cached/live).
+pub service ReleaseNotes {
+    fn latest_release(image: str) -> Option<dockd_ui.ReleaseInfo>;
+}
+
+priv fn json_str_field(body: str, key: str) -> Option<str> {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(body))
+    try {
+        let c = cursor.field(key)?
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Live GitHub Releases layer backed by audited system `curl`.
+pub layer GithubReleaseNotes: ReleaseNotes needs { std.sys.Process, std.sys.Env } {
+    fn latest_release(image: str) -> Option<dockd_ui.ReleaseInfo> {
+        let .Some(gh_repo) = github_repo_from_image(image) else {
+            return .None
+        }
+        let url = "https://api.github.com/repos/$gh_repo/releases/latest"
+        let args: Vec<str> = [
+            "-fsS",
+            "-m",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: dockd/0.3.0",
+        ]
+        if std.sys.Env.var("DOCKD_GHCR_TOKEN") is .Some(tok) {
+            if !tok.is_empty() {
+                args.push("-H")
+                args.push("Authorization: Bearer $tok")
+            }
+        }
+        args.push(url)
+
+        let cmd = std.sys.Command {
+            program: "curl",
+            args,
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if !(out.status is .Code { code: 0 }) {
+            return .None
+        }
+
+        let .Some(tag) = json_str_field(out.stdout, "tag_name") else {
+            return .None
+        }
+        if tag.is_empty() {
+            return .None
+        }
+        let name = json_str_field(out.stdout, "name") ?? ""
+        let html_url = json_str_field(out.stdout, "html_url") ?? ""
+        let published_at = json_str_field(out.stdout, "published_at") ?? ""
+        let raw_body = json_str_field(out.stdout, "body") ?? ""
+        let clipped_body = if raw_body.len() > 1200 {
+            let end = raw_body.floor_char_boundary(1200)
+            let head = raw_body[0..end].clone()
+            "$head\n..."
+        } else {
+            raw_body
+        }
+
+        .Some(dockd_ui.ReleaseInfo {
+            image: image.clone(),
+            repo: gh_repo,
+            tag,
+            name: if name.is_empty() { tag.clone() } else { name },
+            url: html_url,
+            body: clipped_body,
+            published_at,
+        })
+    }
+}

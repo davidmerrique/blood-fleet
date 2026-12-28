@@ -1,0 +1,114 @@
+namespace dockd
+
+// Controller only. Commands and targets come from this fixed inventory.
+priv service Cutover {
+    fn step(host: HostTarget, action: str, stamp: str) fails { OpsError };
+}
+
+priv fn remote(host: HostTarget, command: str) -> str needs { std.sys.Process } fails { OpsError } {
+    // Use dedicated SSH aliases. Connection details belong in the operator's SSH config.
+    let target = "dockd-${host.name()}"
+    run_cmd("", "ssh", ["-o", "BatchMode=yes", target, command.clone()])?.trim()
+}
+
+priv fn compose_remote(host: HostTarget, args: str) -> str needs { std.sys.Process } fails { OpsError } {
+    let name = if host is .Primary { "arcane" } else { "agents" }
+    let root = if host is .Primary { "/srv/compose/stacks" } else { "/opt/stacks" }
+    remote(host, "docker compose --project-directory $root/$name -f $root/$name/compose.yaml $args")?
+}
+
+priv layer SshCutover: Cutover needs { std.sys.Process } {
+    fn step(host: HostTarget, action: str, stamp: str) fails { OpsError } {
+        let service = if host is .Primary { "arcane" } else { "arcane-agent" }
+        match action {
+            "inspect" => {
+                if remote(host, "hostname -s")? != host.name() || compose_remote(host, "config --services")? != service {
+                    fail OpsError { op: "arcane", detail: "unexpected target or additional services" }
+                }
+                let _ = remote(host, "systemctl is-active --quiet dockd-sample")?
+                let _ = compose_remote(host, "config -q")?
+            }
+            "healthy" => {
+                if remote(.Primary, "curl -fsS --max-time 10 -H \"Host: $$(cat /etc/dockd-domain)\" http://127.0.0.1:18780/healthz")? != "ok" { fail invalid() }
+                let _ = remote(.Primary, "systemctl is-active --quiet dockd")?
+                let _ = remote(.Primary, "test -s /var/lib/dockd/owner.json")?
+                if !remote(.Primary, "git -C /srv/compose status --porcelain")?.is_empty() { fail invalid() }
+            }
+            "gate" => {
+                let _ = remote(.Primary, "test -f /etc/dockd/enable-management")?
+                let _ = remote(.Primary, "test ! -e /var/lib/dockd-control/history.db.pending")?
+                for unit in ["dockd-coordinate@sync.timer", "dockd-coordinate@nightly.timer"] {
+                    let _ = remote(.Primary, "systemctl is-active --quiet $unit")?
+                }
+                for unit in ["stacks-update.timer", "stacks-sync.timer", "stacks-update.service", "stacks-sync.service"] {
+                    if remote(.Primary, "systemctl show -p ActiveState --value $unit")? != "inactive" { fail invalid() }
+                }
+            }
+            "archive" => {
+                let dir = "/root/arcane-$stamp"
+                let source = if host is .Primary { "/srv/data/arcane" } else {
+                    remote(host, "docker volume inspect --format '{{.Mountpoint}}' agents_agent-data")?
+                }
+                if !(host is .Primary) && source != "/var/lib/docker/volumes/agents_agent-data/_data" { fail invalid() }
+                let project = if host is .Primary { "arcane" } else { "agents" }
+                let _ = remote(host, "mkdir -m 700 $dir")?
+                let root = if host is .Primary { "/srv/compose/stacks" } else { "/opt/stacks" }
+                let _ = remote(host, "cp -p $root/$project/compose.yaml $dir/")?
+                if compose_remote(host, "images -q")?.is_empty() { fail invalid() }
+                let _ = compose_remote(host, "stop $service")?
+                let _ = remote(host, "tar -C $source -czf $dir/data.tar.gz .")?
+                let _ = remote(host, "tar -tzf $dir/data.tar.gz > /dev/null")?
+            }
+            "remove" => {
+                let _ = compose_remote(host, "rm -f $service")?
+                if !compose_remote(host, "ps --all -q $service")?.is_empty() { fail invalid() }
+            }
+            "restore" => {
+                let _ = compose_remote(host, "up -d --wait --pull never --no-build $service")?
+            }
+            _ => fail invalid(),
+        }
+    }
+}
+
+priv fn arcane(action: str, stamp: str, apply: bool, backup: str) -> u8
+    needs { Cutover, std.sys.Stdio }
+    fails { OpsError }
+{
+    let hosts: Vec<HostTarget> = [.WorkerA, .WorkerB, .WorkerC, .Primary]
+    if action != "plan" && action != "retire" && action != "restore" { fail invalid() }
+    if apply && (action == "plan" || !safe_target(backup)) { fail invalid() }
+    for h in hosts { Cutover.step(h, "inspect", stamp)? }
+    if action != "restore" { Cutover.step(.Primary, "healthy", stamp)? }
+    if !apply {
+        std.sys.Stdio.eprintln("Verified all four projects. No changes requested.")
+        return 0
+    }
+    if action == "restore" {
+        hosts.reverse()
+        for h in hosts { Cutover.step(h, "restore", stamp)? }
+        return 0
+    }
+    Cutover.step(.Primary, "gate", stamp)?
+    let attempted: Vec<HostTarget> = []
+    try {
+        for h in hosts {
+            attempted.push(h)
+            Cutover.step(h, "archive", stamp)?
+        }
+        for h in hosts { Cutover.step(h, "remove", stamp)? }
+        Cutover.step(.Primary, "healthy", stamp)?
+    } catch {
+        err => {
+            attempted.reverse()
+            for h in attempted {
+                try { Cutover.step(h, "restore", stamp)? } catch {
+                    OpsError { .. } => std.sys.Stdio.eprintln("Manual recovery needed on ${h.name()}"),
+                }
+            }
+            fail err
+        }
+    }
+    std.sys.Stdio.eprintln("Retired Arcane. Retained /root/arcane-$stamp on each host.")
+    0
+}

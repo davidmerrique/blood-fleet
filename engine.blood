@@ -1,0 +1,544 @@
+namespace dockd
+
+/// Loaded stack paired with its raw YAML (used by linting without re-reading disk).
+pub struct LoadedStack {
+    pub spec: StackSpec,
+    pub raw_yaml: str,
+}
+
+/// Discovers and parses every Compose stack for `host` using strictly read-only `RepoRead`.
+pub fn load_host_stacks(repo_root: str, host: HostTarget) -> Vec<LoadedStack>
+    needs { RepoRead }
+    fails { OpsError, ComposeError }
+{
+    let auto_list = if host is .Primary {
+        RepoRead.read_auto_update_list(repo_root)?
+    } else {
+        []
+    }
+    let names = RepoRead.list_stack_dirs(repo_root, host)?
+    let loaded: Vec<LoadedStack> = []
+    for name in names {
+        let (fname, raw, sibling) = RepoRead.read_stack_compose(repo_root, host, name)?
+        let is_auto = auto_list.contains(name)
+        let spec = parse_compose_stack(
+            host,
+            name,
+            fname,
+            raw,
+            StackFlags { auto_update: is_auto, has_sibling_compose: sibling },
+        )?
+        loaded.push(LoadedStack { spec, raw_yaml: raw })
+    }
+    loaded
+}
+
+/// Runs all house-style & safety lint rules across the selected hosts (read-only).
+pub fn lint_hosts(repo_root: str, hosts: Vec<HostTarget>) -> Vec<LintFinding>
+    needs { RepoRead }
+    fails { OpsError, ComposeError }
+{
+    let all: Vec<LintFinding> = []
+    for h in hosts {
+        let loaded = load_host_stacks(repo_root, h)?
+        for item in loaded {
+            let fs = lint_stack(item.spec, item.raw_yaml)
+            for f in move fs {
+                all.push(move f)
+            }
+        }
+    }
+    all
+}
+
+@derive(Eq, Show)
+pub struct DriftItem {
+    pub stack: str,
+    pub expected: Vec<str>,
+    pub running: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct DriftReport {
+    pub git_dirty: bool,
+    pub dirty_summary: str,
+    pub image_drift: Vec<DriftItem>,
+}
+
+/// Equivalent to `stacks-sync --check`: inspects working-tree cleanliness and
+/// compares desired `docker compose config --images` against live `docker compose ps`.
+pub fn check_host_drift(repo_root: str, host: HostTarget) -> DriftReport
+    needs { RepoRead, ComposeExec }
+    fails { OpsError }
+{
+    let status = RepoRead.git_status_porcelain(repo_root)?.trim()
+    let git_dirty = !status.is_empty()
+    let names = RepoRead.list_stack_dirs(repo_root, host)?
+    let base = std.path.join(repo_root, stack_subdir(repo_root, host))
+    let drifts: Vec<DriftItem> = []
+
+    for name in names {
+        let sdir = std.path.join(base, name)
+        let want = ComposeExec.compose_config_images(sdir)?
+        let have = ComposeExec.compose_ps_images(sdir)?
+        if want != have {
+            drifts.push(DriftItem {
+                stack: name.clone(),
+                expected: want,
+                running: have,
+            })
+        }
+    }
+
+    DriftReport {
+        git_dirty,
+        dirty_summary: status,
+        image_drift: drifts,
+    }
+}
+
+@derive(Eq, Show)
+pub enum SyncOutcome {
+    UpToDate,
+    DryRun { commits: Vec<str>, stacks: Vec<str> },
+    BlockedMount { mount_path: str },
+    BlockedDirty { status: str, commits: Vec<str> },
+    Applied { commits: Vec<str>, deployed: Vec<str>, removed: Vec<str> },
+}
+
+/// Reconciles `repo_root` for `host`.
+/// - Always fetches origin first.
+/// - When `apply == false`, never mutates git or Docker (dry-run by default).
+/// - When `apply == true`, enforces `HostGuard` mount health and clean working tree,
+///   notifying Sidenote on any block, then fast-forwards and runs real `docker compose up`.
+pub fn reconcile_sync(repo_root: str, host: HostTarget, apply: bool) -> SyncOutcome
+    needs { RepoRead, HostGuard, ComposeExec, Notify }
+    fails { OpsError, ComposeError }
+{
+    RepoRead.git_fetch_origin(repo_root)?
+    let head = RepoRead.git_head(repo_root)?
+    let target = RepoRead.git_origin_main(repo_root)?
+    if head == target {
+        return .UpToDate
+    }
+
+    let commits = RepoRead.git_incoming_commits(repo_root)?
+    let changed = RepoRead.git_changed_stacks(repo_root, host)?
+
+    if !apply {
+        return .DryRun { commits, stacks: changed }
+    }
+
+    // Evaluate host safety guards through the formally verified reconciler state machine
+    let mount_ok = match host.required_mount() {
+        .Some(mount_path) => HostGuard.is_mounted(mount_path),
+        .None => true,
+    }
+    let status = RepoRead.git_status_porcelain(repo_root)?.trim()
+    let git_dirty = !status.is_empty()
+
+    let state0 = StackState.initial(InitialGuards { mount_ok, git_dirty })
+    let .Some(state1) = step_stack(state0, .BeginSync) else {
+        fail OpsError { op: "reconcile_sync", detail: "illegal reconciler state transition" }
+    }
+
+    match state1.phase {
+        .BlockedMount => {
+            let mount_path = host.required_mount() ?? ""
+            Notify.alert(
+                "dockd sync blocked on ${host.name()}",
+                "Required mount $mount_path is not mounted; refusing to apply changes.",
+            )
+            return .BlockedMount { mount_path }
+        }
+        .BlockedDirty => {
+            Notify.alert(
+                "dockd sync blocked on ${host.name()}",
+                "Uncommitted edits in $repo_root:\n$status",
+            )
+            return .BlockedDirty { status, commits }
+        }
+        .Syncing => {}
+        _ => fail OpsError { op: "reconcile_sync", detail: "unexpected reconciler phase" },
+    }
+
+    ComposeExec.git_ff_only(repo_root)?
+
+    let base = std.path.join(repo_root, stack_subdir(repo_root, host))
+    let deployed: Vec<str> = []
+    let removed: Vec<str> = []
+
+    for s in changed {
+        if !RepoRead.stack_compose_exists(repo_root, host, s) {
+            removed.push(s.clone())
+            continue
+        }
+        let (fname, raw, sibling) = RepoRead.read_stack_compose(repo_root, host, s)?
+        let spec = parse_compose_stack(
+            host,
+            s,
+            fname,
+            raw,
+            StackFlags { auto_update: false, has_sibling_compose: sibling },
+        )?
+        let sdir = std.path.join(base, s)
+        let _ = ComposeExec.compose_up(sdir, spec.has_build)?
+        deployed.push(s.clone())
+    }
+
+    let _done = step_stack(state1, .FinishSync)
+    .Applied { commits, deployed, removed }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Registry-Smart Updater, Retry-After Backoff & Automatic Rollback
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StackUpdateStatus {
+    Current,
+    WouldUpdate,
+    Updated,
+    RolledBack,
+    Failed,
+    Skipped,
+}
+
+@derive(Eq, Show)
+pub struct StackUpdateResult {
+    pub stack: str,
+    pub status: StackUpdateStatus,
+    pub changed_services: Vec<str>,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct UpdateReport {
+    pub blocked_mount: Option<str>,
+    pub results: Vec<StackUpdateResult>,
+}
+
+/// Extracts the bare `sha256:...` digest from either `repo@sha256:...` or `sha256:...`.
+pub fn extract_sha256(digest_or_repo: str) -> str {
+    let at_opt: Option<u64> = try {
+        .Some(digest_or_repo.find("@")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match at_opt {
+        .Some(idx) => digest_or_repo[(idx + 1)..digest_or_repo.len()].trim(),
+        .None => digest_or_repo.trim(),
+    }
+}
+
+priv fn find_running_digest(running: Vec<dockd_ui.ServiceDigest>, service: str) -> Option<dockd_ui.ServiceDigest> {
+    for r in running {
+        if r.service == service {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn pull_service_with_backoff(stack_dir: str, service: str, max_attempts: u64) -> PullResult
+    needs { ComposeExec, std.sys.Clock }
+{
+    let limit = if max_attempts == 0 { 1 } else { max_attempts }
+    loop (attempt: u64 = 0) {
+        let res = ComposeExec.compose_pull_service(stack_dir, service)
+        match res {
+            .RateLimited { retry_after_ms, detail } => {
+                if attempt + 1 >= limit {
+                    break .RateLimited { retry_after_ms, detail }
+                }
+                let delay_ms = compute_backoff_ms(attempt, .Some(retry_after_ms))
+                std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1000000).to_i64() })
+                continue(attempt + 1)
+            }
+            other => break other,
+        }
+    }
+}
+
+/// Registry-smart image updater replacing `stacks-update` + `kuma-run`.
+/// - Checks OCI manifest digests BEFORE pulling so unchanged services never burn GHCR quota.
+/// - Records pre-update digests into `Journal` (`bsqlite`) before recreating.
+/// - Pulls changed services sequentially with 1s pacing and `Retry-After` backoff.
+/// - Rolls back automatically if `docker compose up -d --wait` fails, alerting Sidenote + Kuma.
+pub fn reconcile_update(
+    repo_root: str,
+    host: HostTarget,
+    target_stack: Option<str>,
+    apply: bool,
+) -> UpdateReport
+    needs { RepoRead, HostGuard, RegistryCheck, ComposeExec, Journal, Notify, std.sys.Clock }
+    fails { OpsError, ComposeError }
+{
+    let mount_ok = match host.required_mount() {
+        .Some(mount_path) => HostGuard.is_mounted(mount_path),
+        .None => true,
+    }
+    if apply && !mount_ok {
+        let mount_path = host.required_mount() ?? ""
+        Notify.alert(
+            "dockd update blocked on ${host.name()}",
+            "Required mount $mount_path is not mounted; refusing to update containers.",
+        )
+        Notify.kuma_push("down", "blocked: missing mount $mount_path")
+        return UpdateReport { blocked_mount: .Some(mount_path), results: [] }
+    }
+
+    let stacks: Vec<str> = match target_stack {
+        .Some(one) => [one.clone()],
+        .None => RepoRead.read_auto_update_list(repo_root)?,
+    }
+
+    let base = std.path.join(repo_root, stack_subdir(repo_root, host))
+    let results: Vec<StackUpdateResult> = []
+    let updated_names: Vec<str> = []
+    let failed_names: Vec<str> = []
+
+    for stack_name in stacks {
+        if !safe_target(stack_name) { fail OpsError { op: "update", detail: "unsafe stack" } }
+        if !RepoRead.stack_compose_exists(repo_root, host, stack_name) {
+            results.push(StackUpdateResult {
+                stack: stack_name.clone(),
+                status: .Skipped,
+                changed_services: [],
+                detail: "no compose file in repo",
+            })
+            continue
+        }
+
+        let (fname, raw, sibling) = RepoRead.read_stack_compose(repo_root, host, stack_name)?
+        let spec = parse_compose_stack(
+            host,
+            stack_name,
+            fname,
+            raw,
+            StackFlags { auto_update: true, has_sibling_compose: sibling },
+        )?
+        let sdir = std.path.join(base, stack_name)
+
+        if apply && sibling { fail OpsError { op: "update", detail: "ambiguous Compose files" } }
+        // Read running container digests (if Docker is unavailable in dry-run, treat as empty)
+        let running = if apply {
+            ComposeExec.compose_running_digests(sdir)?
+        } else {
+            ComposeExec.compose_running_digests(sdir) ?? []
+        }
+
+        let to_pull: Vec<str> = []
+        let probe_err = ""
+
+        for svc in spec.services {
+            if !svc.policy.allows_registry_pull() || svc.policy is .DigestPinned {
+                continue
+            }
+            match probe_digest_with_backoff(svc.image, 4) {
+                .Digest { value } => {
+                    let remote_sha = extract_sha256(value)
+                    let cur_sha = match find_running_digest(running, svc.name) {
+                        .Some(r) => extract_sha256(r.repo_digest),
+                        .None => "",
+                    }
+                    if cur_sha.is_empty() || cur_sha != remote_sha {
+                        to_pull.push(svc.name.clone())
+                    }
+                }
+                .Skipped { .. } => {}
+                .RateLimited { detail, .. } => {
+                    probe_err = "rate limited probing ${svc.name}: $detail"
+                    break
+                }
+                .Error { detail } => {
+                    probe_err = "manifest probe failed for ${svc.name}: $detail"
+                    break
+                }
+            }
+        }
+
+        if !probe_err.is_empty() {
+            failed_names.push(stack_name.clone())
+            if apply {
+                Journal.record_run(host, stack_name, "failed", probe_err)?
+            }
+            results.push(StackUpdateResult {
+                stack: stack_name.clone(),
+                status: .Failed,
+                changed_services: [],
+                detail: probe_err,
+            })
+            continue
+        }
+
+        if to_pull.is_empty() {
+            results.push(StackUpdateResult {
+                stack: stack_name.clone(),
+                status: .Current,
+                changed_services: [],
+                detail: "all services match upstream digests",
+            })
+            continue
+        }
+
+        if !apply {
+            results.push(StackUpdateResult {
+                stack: stack_name.clone(),
+                status: .WouldUpdate,
+                changed_services: to_pull,
+                detail: "dry run; re-run with --apply",
+            })
+            continue
+        }
+
+        for name in to_pull {
+            if !safe_target(name) || find_running_digest(running, name).is_none() {
+                fail OpsError { op: "update", detail: "no rollback target for $stack_name/$name" }
+            }
+        }
+
+        // Drive update transitions through the formally verified state machine
+        let s0 = StackState.initial(InitialGuards { mount_ok, git_dirty: false })
+        let .Some(s1) = step_stack(s0, .BeginUpdate) else {
+            fail OpsError { op: "reconcile_update", detail: "illegal BeginUpdate transition" }
+        }
+
+        // Always record pre-update digests in bsqlite BEFORE mutating anything
+        if !running.is_empty() {
+            Journal.record_snapshot(host, stack_name, running)?
+        }
+        let .Some(s2) = step_stack(s1, .RecordDigestAndApply) else {
+            fail OpsError { op: "reconcile_update", detail: "illegal RecordDigestAndApply transition" }
+        }
+
+        // Sequential pulls with 1s pacing and Retry-After backoff
+        let pull_fail = ""
+        for svc_name in to_pull {
+            match pull_service_with_backoff(sdir, svc_name, 4) {
+                .Pulled => {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+                }
+                .RateLimited { detail, .. } => {
+                    pull_fail = "rate limited pulling $svc_name: $detail"
+                    break
+                }
+                .Failed { detail } => {
+                    pull_fail = "pull failed for $svc_name: $detail"
+                    break
+                }
+            }
+        }
+
+        if !pull_fail.is_empty() {
+            failed_names.push(stack_name.clone())
+            Journal.record_run(host, stack_name, "failed", pull_fail)?
+            results.push(StackUpdateResult {
+                stack: stack_name.clone(),
+                status: .Failed,
+                changed_services: to_pull,
+                detail: pull_fail,
+            })
+            continue
+        }
+
+        // Recreate through real docker compose
+        let up_res: Result<str, OpsError> = try ComposeExec.compose_up(sdir, spec.has_build)
+        match up_res {
+            .Ok(_) => {
+                let _done = step_stack(s2, .FinishUpdateOk)
+                let svc_list = std.text.join(to_pull, ", ")
+                Journal.record_run(host, stack_name, "updated", "services: $svc_list")?
+                updated_names.push(stack_name.clone())
+                results.push(StackUpdateResult {
+                    stack: stack_name.clone(),
+                    status: .Updated,
+                    changed_services: to_pull,
+                    detail: "updated: $svc_list",
+                })
+            }
+            .Err(up_err) => {
+                let .Some(s3) = step_stack(s2, .UpdateFailed) else {
+                    fail OpsError { op: "reconcile_update", detail: "illegal UpdateFailed transition" }
+                }
+                failed_names.push(stack_name.clone())
+                let restored = false
+                let msg = if !running.is_empty() {
+                    let rb_res: Result<str, OpsError> = try ComposeExec.compose_rollback(sdir, fname, running)
+                    let _rb_done = step_stack(s3, .FinishRollback)
+                    match rb_res {
+                        .Ok(_) => { restored = true; "up failed (${up_err.detail}); rolled back to saved digests" }
+                        .Err(rb_err) => "up failed (${up_err.detail}); rollback ALSO failed (${rb_err.detail})",
+                    }
+                } else {
+                    "up failed (${up_err.detail}); no prior running snapshot to roll back"
+                }
+                Journal.record_run(host, stack_name, if restored { "rolled_back" } else { "failed" }, msg)?
+                Notify.alert("dockd update FAILED on ${host.name()}/$stack_name", msg)
+                results.push(StackUpdateResult {
+                    stack: stack_name.clone(),
+                    status: if restored { StackUpdateStatus.RolledBack } else { StackUpdateStatus.Failed },
+                    changed_services: to_pull,
+                    detail: msg,
+                })
+            }
+        }
+    }
+
+    if apply {
+        if !failed_names.is_empty() {
+            let flist = std.text.join(failed_names, " ")
+            Notify.alert("dockd update failed on ${host.name()}", "Failed stacks: $flist")
+            Notify.kuma_push("down", "FAILED: $flist")
+        } else if !updated_names.is_empty() {
+            let ulist = std.text.join(updated_names, " ")
+            Notify.kuma_push("up", "updated: $ulist")
+        } else {
+            Notify.kuma_push("up", "all opt-in stacks current")
+        }
+    }
+
+    UpdateReport { blocked_mount: .None, results }
+}
+
+@derive(Eq, Show)
+pub enum RollbackOutcome {
+    NoSnapshot,
+    BlockedMount { mount_path: str },
+    DryRun { targets: Vec<dockd_ui.ServiceDigest> },
+    Applied { targets: Vec<dockd_ui.ServiceDigest> },
+}
+
+/// Restores a stack to its most recently journaled pre-update image digests.
+pub fn rollback_stack(
+    repo_root: str,
+    host: HostTarget,
+    stack_name: str,
+    apply: bool,
+) -> RollbackOutcome
+    needs { RepoRead, HostGuard, ComposeExec, Journal, Notify }
+    fails { OpsError }
+{
+    if !safe_target(stack_name) { fail OpsError { op: "rollback", detail: "invalid stack" } }
+    let snapshots = Journal.latest_snapshot(host, stack_name)?
+    if snapshots.is_empty() {
+        return .NoSnapshot
+    }
+    if !apply {
+        return .DryRun { targets: snapshots }
+    }
+    if host.required_mount() is .Some(mount_path) {
+        if !HostGuard.is_mounted(mount_path) {
+            Notify.alert(
+                "dockd rollback blocked on ${host.name()}/$stack_name",
+                "Required mount $mount_path is not mounted.",
+            )
+            return .BlockedMount { mount_path }
+        }
+    }
+    let (fname, _, _) = RepoRead.read_stack_compose(repo_root, host, stack_name)?
+    let sdir = std.path.join(std.path.join(repo_root, stack_subdir(repo_root, host)), stack_name)
+    let _ = ComposeExec.compose_rollback(sdir, fname, snapshots)?
+    Journal.record_run(host, stack_name, "manual_rollback", "restored ${snapshots.len()} service(s)")?
+    .Applied { targets: snapshots }
+}

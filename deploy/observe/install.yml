@@ -1,0 +1,138 @@
+---
+- name: Install only the read-only observer from an extracted GitHub release
+  hosts: primary
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    bundle: "{{ playbook_dir }}/../.."
+    release: "{{ lookup('file', playbook_dir + '/../../VERSION') | trim }}"
+    destination: "/opt/dockd/releases/{{ release }}"
+    guests:
+      - { id: "{{ worker_a_id }}", host: worker-a }
+      - { id: "{{ worker_b_id }}", host: worker-b }
+      - { id: "{{ worker_c_id }}", host: worker-c }
+  tasks:
+    - name: Require distinct numeric guest IDs from private inventory
+      ansible.builtin.assert:
+        that:
+          - item.id | string is match('^[1-9][0-9]{2,8}$')
+          - guests | map(attribute='id') | map('int') | unique | length == 3
+      loop: "{{ guests }}"
+    - name: Validate the private HTTPS hostname
+      ansible.builtin.assert:
+        that:
+          - dockd_domain is defined
+          - dockd_domain | length <= 253
+          - dockd_domain is match('^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
+    - name: Validate version before using release paths
+      ansible.builtin.assert:
+        that: release is match('^v[0-9]+[.][0-9]+[.][0-9]+$')
+    - name: Verify artifact contents on the controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command: shasum -a 256 -c SHA256SUMS
+      args:
+        chdir: "{{ bundle }}"
+      changed_when: false
+      check_mode: false
+    - name: Check Primary prerequisites
+      ansible.builtin.shell: |
+        set -eu
+        test "$(hostname -s)" = primary
+        for tool in openssl curl docker; do command -v "$tool"; done
+        test ! -e /var/lib/dockd/key.json || test -s /var/lib/dockd/owner.json
+        test -d /srv/compose/stacks
+        mountpoint -q /mnt/shared
+        systemctl is-active docker
+        docker ps -q --no-trunc | sort
+      changed_when: false
+      check_mode: false
+    - name: Check guests before installing
+      delegate_to: hypervisor
+      ansible.builtin.shell: |
+        set -eu
+        test "$(pct exec {{ item.id }} -- hostname)" = {{ item.host }}
+        pct exec {{ item.id }} -- test -d /opt/stacks/{{ item.host }}
+        pct exec {{ item.id }} -- test -d /opt/stacks/agents
+        pct exec {{ item.id }} -- systemctl is-active docker
+        if test "{{ item.host }}" = worker-c; then pct exec {{ item.id }} -- mountpoint -q /mnt/archive; fi
+      loop: "{{ guests }}"
+      changed_when: false
+      check_mode: false
+    - name: Install fixed Observe units
+      when: not ansible_check_mode
+      block:
+        - name: Create unprivileged gateway account
+          ansible.builtin.user:
+            name: dockd
+            system: true
+            shell: /usr/sbin/nologin
+            create_home: false
+        - name: Prepare Primary paths and retain existing agent credentials
+          ansible.builtin.shell: |
+            set -eu
+            install -d -m 755 {{ destination }}/assets {{ destination }}/deploy/observe
+            install -d -m 700 /etc/dockd
+            umask 077
+            for host in primary worker-a worker-b worker-c; do
+              test -s /etc/dockd/$host || openssl rand -hex 32 > /etc/dockd/$host
+            done
+        - name: Install dashboard and collector
+          ansible.builtin.copy:
+            src: "{{ bundle }}/{{ item }}"
+            dest: "{{ destination }}/{{ item }}"
+            mode: preserve
+            backup: true
+          loop: [dockd, assets/, deploy/observe/]
+        - name: Confirm that the new binary identifies the expected version
+          ansible.builtin.shell: test "$({{ destination }}/dockd version)" = "{{ release }}"
+          changed_when: false
+        - name: Install the WebAuthn domain on the primary
+          when: not (stage_only | default(false) | bool)
+          ansible.builtin.copy:
+            content: "{{ dockd_domain }}"
+            dest: /etc/dockd-domain
+            owner: root
+            mode: "0644"
+        - name: Activate the gateway and local collector
+          when: not (stage_only | default(false) | bool)
+          ansible.builtin.shell: |
+            set -eu
+            cd /opt/dockd
+            ln -sfn releases/{{ release }} next
+            mv -Tf next current
+            install -m 644 current/deploy/observe/*.service /etc/systemd/system/
+            systemctl daemon-reload
+            systemctl enable dockd.service dockd-sample.service
+            systemctl restart dockd.service dockd-sample.service
+        - name: Allocate temporary private relay
+          delegate_to: hypervisor
+          ansible.builtin.tempfile:
+            state: directory
+            path: /var/tmp
+            prefix: dockd-install-
+          register: relay
+        - name: Relay only the binary and collector unit
+          delegate_to: hypervisor
+          ansible.builtin.copy:
+            src: "{{ bundle }}/{{ item }}"
+            dest: "{{ relay.path }}/{{ item | basename }}"
+            mode: "0600"
+          loop: [dockd, deploy/observe/dockd-sample.service]
+        - name: Relay the WebAuthn domain for worker reports
+          when: not (stage_only | default(false) | bool)
+          delegate_to: hypervisor
+          ansible.builtin.copy:
+            content: "{{ dockd_domain }}"
+            dest: "{{ relay.path }}/domain"
+            mode: "0600"
+        - name: Install a separate credential and outbound observer on each guest
+          ansible.builtin.include_tasks: guest.yml
+          loop: "{{ guests }}"
+      always:
+        - name: Remove credential relay
+          delegate_to: hypervisor
+          when: relay.path is defined
+          ansible.builtin.file:
+            path: "{{ relay.path }}"
+            state: absent

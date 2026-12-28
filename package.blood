@@ -1,0 +1,12 @@
+Package {
+    name: "dockd"
+    version: "0.10.0"
+    entry: "dockd.main"
+    deps: [
+        Dep { name: "dockd_ui", source: .Path { path: "ui" }, caps: [] }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

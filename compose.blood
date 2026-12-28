@@ -1,0 +1,341 @@
+namespace dockd
+
+@derive(Eq, Show)
+pub struct ComposeError {
+    pub stack: str,
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StackFlags {
+    pub auto_update: bool,
+    pub has_sibling_compose: bool,
+}
+
+/// Parses a Compose YAML document using Blood's native `yaml` package into a typed `StackSpec`.
+pub fn parse_compose_stack(
+    host: HostTarget,
+    stack_name: str,
+    compose_file: str,
+    raw_yaml: str,
+    flags: StackFlags,
+) -> StackSpec fails { ComposeError } {
+    let doc = try { yaml.parse(raw_yaml)? } catch {
+        e => fail ComposeError { stack: stack_name.clone(), message: "YAML parse failed: $e" }
+    }
+    let .Some(root) = doc.root_id() else {
+        fail ComposeError { stack: stack_name.clone(), message: "empty YAML document" }
+    }
+
+    let declared_name: Option<str> = match doc.get(root, "name") {
+        .Some(nid) => doc.as_str(nid),
+        .None => .None,
+    }
+
+    let services: Vec<ServiceSpec> = []
+    let stack_has_build = false
+
+    if doc.get(root, "services") is .Some(svcs_id) {
+        if doc.kind(svcs_id) is .Map {
+            let cur = doc.first_child(svcs_id)
+            loop (node: Option<yaml.NodeId> = cur) {
+                let .Some(key_id) = node else { break }
+                let .Some(val_id) = doc.next_child(svcs_id, key_id) else { break }
+                let svc_name = doc.as_str(key_id) ?? ""
+                let svc = parse_service(doc, svc_name, val_id)
+                if svc.has_build {
+                    stack_has_build = true
+                }
+                services.push(move svc)
+                continue(doc.next_child(svcs_id, val_id))
+            }
+        }
+    }
+
+    StackSpec {
+        host,
+        name: stack_name.clone(),
+        compose_file: compose_file.clone(),
+        declared_name,
+        auto_update: flags.auto_update,
+        has_build: stack_has_build,
+        has_sibling_compose: flags.has_sibling_compose,
+        services,
+    }
+}
+
+/// Looks up `key` on `map_id`, following YAML merge keys (`<<: *anchor` or `<<: [*a, *b]`)
+/// and resolving aliases via `yaml.Doc.resolve`.
+priv fn map_get_merged(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    if doc.get(map_id, key) is .Some(direct) {
+        return doc.resolve(direct)
+    }
+    let .Some(merge_val) = doc.get(map_id, "<<") else { return .None }
+    let resolved = doc.resolve(merge_val) ?? merge_val
+    match doc.kind(resolved) {
+        .Map => {
+            if doc.get(resolved, key) is .Some(v) {
+                return doc.resolve(v)
+            }
+            .None
+        }
+        .Seq => {
+            loop (cur: Option<yaml.NodeId> = doc.first_child(resolved)) {
+                let .Some(item) = cur else { break .None }
+                let target = doc.resolve(item) ?? item
+                if doc.kind(target) is .Map {
+                    if doc.get(target, key) is .Some(v) {
+                        break doc.resolve(v)
+                    }
+                }
+                continue(doc.next_child(resolved, item))
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_service(doc: yaml.Doc, svc_name: str, val_id: yaml.NodeId) -> ServiceSpec {
+    let image = match map_get_merged(doc, val_id, "image") {
+        .Some(id) => doc.as_str(id) ?? "",
+        .None => "",
+    }
+    let has_build = map_get_merged(doc, val_id, "build").is_some()
+    let ports = read_string_list(doc, val_id, "ports")
+    let env_files = read_env_files(doc, val_id)
+    let volumes = read_string_list(doc, val_id, "volumes")
+    let sec_opts = read_string_list(doc, val_id, "security_opt")
+
+    let has_no_new_privs = false
+    for opt in sec_opts {
+        if opt.contains("no-new-privileges:true") || opt.contains("no-new-privileges=true") {
+            has_no_new_privs = true
+        }
+    }
+
+    let policy = classify_image(image)
+    ServiceSpec {
+        name: svc_name.clone(),
+        image,
+        policy,
+        has_build,
+        has_no_new_privs,
+        ports,
+        env_files,
+        volumes,
+    }
+}
+
+priv fn read_string_list(doc: yaml.Doc, parent: yaml.NodeId, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list_id) = map_get_merged(doc, parent, field) else { return out }
+    match doc.kind(list_id) {
+        .Seq => {
+            loop (cur: Option<yaml.NodeId> = doc.first_child(list_id)) {
+                let .Some(item) = cur else { break }
+                if doc.as_str(item) is .Some(s) {
+                    out.push(move s)
+                }
+                continue(doc.next_child(list_id, item))
+            }
+        }
+        .Scalar => {
+            if doc.as_str(list_id) is .Some(s) {
+                out.push(move s)
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn read_env_files(doc: yaml.Doc, parent: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(ef_id) = map_get_merged(doc, parent, "env_file") else { return out }
+    match doc.kind(ef_id) {
+        .Scalar => {
+            if doc.as_str(ef_id) is .Some(s) { out.push(move s) }
+        }
+        .Seq => {
+            loop (cur: Option<yaml.NodeId> = doc.first_child(ef_id)) {
+                let .Some(item) = cur else { break }
+                match doc.kind(item) {
+                    .Scalar => {
+                        if doc.as_str(item) is .Some(s) { out.push(move s) }
+                    }
+                    .Map => {
+                        if doc.get(item, "path") is .Some(pid) {
+                            if doc.as_str(pid) is .Some(s) { out.push(move s) }
+                        }
+                    }
+                    _ => {}
+                }
+                continue(doc.next_child(ef_id, item))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Detects unescaped Compose `${VAR}` interpolation while allowing `$$` shell escapes
+/// (such as `$${POSTGRES_USER}` inside healthcheck commands).
+pub fn has_unescaped_compose_var(raw: str) -> bool {
+    let dollar: u8 = '$'
+    let lbrace: u8 = '{'
+    let n = raw.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if raw.byte(i) == dollar {
+            let next = raw.byte(i + 1)
+            if next == dollar {
+                i += 2
+                continue
+            }
+            if next == lbrace {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Only explicit loopback bindings are trusted by the default lint policy.
+pub fn is_allowed_primary_port(port_spec: str) -> bool {
+    port_spec.starts_with("127.0.0.1:") || port_spec.starts_with("[::1]:")
+}
+
+/// Applies the project safety checks to one stack.
+pub fn lint_stack(stack: StackSpec, raw_yaml: str) -> Vec<LintFinding> {
+    let findings: Vec<LintFinding> = []
+
+    if stack.has_sibling_compose {
+        findings.push(LintFinding {
+            host: stack.host,
+            stack: stack.name.clone(),
+            service: "",
+            rule: "no-sibling-compose",
+            severity: .Error,
+            message: "both compose.yaml and docker-compose.yml exist; Compose precedence will split project labels",
+        })
+    }
+
+    match stack.declared_name {
+        .Some(n) if n != stack.name => {
+            findings.push(LintFinding {
+                host: stack.host,
+                stack: stack.name.clone(),
+                service: "",
+                rule: "name-matches-dir",
+                severity: .Error,
+                message: "declared name '$n' does not match stack directory '${stack.name}'",
+            })
+        }
+        .None if stack.host is .Primary => {
+            findings.push(LintFinding {
+                host: stack.host,
+                stack: stack.name.clone(),
+                service: "",
+                rule: "name-matches-dir",
+                severity: .Warn,
+                message: "missing top-level `name: ${stack.name}`",
+            })
+        }
+        _ => {}
+    }
+
+    // Flag implicit shell interpolation on the primary host.
+    if stack.host is .Primary && has_unescaped_compose_var(raw_yaml) {
+        findings.push(LintFinding {
+            host: stack.host,
+            stack: stack.name.clone(),
+            service: "",
+            rule: "no-var-interpolation",
+            severity: .Warn,
+            message: "found unescaped Compose variable interpolation; prefer direct env_file under /etc/dockd/secrets/",
+        })
+    }
+
+    for svc in stack.services {
+        // Local images must never be in auto-update.txt
+        if stack.auto_update && !svc.policy.allows_registry_pull() {
+            findings.push(LintFinding {
+                host: stack.host,
+                stack: stack.name.clone(),
+                service: svc.name.clone(),
+                rule: "local-not-auto-updated",
+                severity: .Error,
+                message: "stack is in auto-update.txt but service uses local image '${svc.image}'",
+            })
+        }
+
+        // Database images should pin their major series, never :latest
+        if is_database_image(svc.image) && image_tag_part(svc.image) == "latest" {
+            findings.push(LintFinding {
+                host: stack.host,
+                stack: stack.name.clone(),
+                service: svc.name.clone(),
+                rule: "db-major-pin",
+                severity: .Error,
+                message: "database image '${svc.image}' uses :latest; pin within a major series",
+            })
+        }
+
+        // Primary-specific hardening & separation checks
+        if stack.host is .Primary {
+            if !svc.has_no_new_privs {
+                findings.push(LintFinding {
+                    host: stack.host,
+                    stack: stack.name.clone(),
+                    service: svc.name.clone(),
+                    rule: "no-new-privileges",
+                    severity: .Warn,
+                    message: "missing security_opt: [no-new-privileges:true]",
+                })
+            }
+
+            for ef in svc.env_files {
+                if !ef.starts_with("/etc/dockd/secrets/") {
+                    findings.push(LintFinding {
+                        host: stack.host,
+                        stack: stack.name.clone(),
+                        service: svc.name.clone(),
+                        rule: "secrets-in-etc",
+                        severity: .Error,
+                        message: "env_file '$ef' is outside /etc/dockd/secrets/",
+                    })
+                }
+            }
+
+            for vol in svc.volumes {
+                // Relative bind mounts inside /srv/compose are allowed only when read-only (:ro)
+                if vol.starts_with("./") && !vol.ends_with(":ro") {
+                    findings.push(LintFinding {
+                        host: stack.host,
+                        stack: stack.name.clone(),
+                        service: svc.name.clone(),
+                        rule: "data-outside-git",
+                        severity: .Error,
+                        message: "writable relative bind mount '$vol' puts state inside the git tree; move to /srv/data/",
+                    })
+                }
+            }
+
+            for p in svc.ports {
+                if !is_allowed_primary_port(p) {
+                    findings.push(LintFinding {
+                        host: stack.host,
+                        stack: stack.name.clone(),
+                        service: svc.name.clone(),
+                        rule: "allowed-host-ports",
+                        severity: .Warn,
+                        message: "published port '$p' is not restricted to loopback. Review exposure before deploying",
+                    })
+                }
+            }
+        }
+    }
+
+    findings
+}

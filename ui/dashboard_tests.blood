@@ -1,0 +1,225 @@
+namespace dockd_ui
+
+priv fn sample_overview() -> OverviewResponse {
+    OverviewResponse {
+        stacks: [
+            StackView {
+                host: "primary",
+                name: "docs",
+                compose_file: "compose.yaml",
+                auto_update: true,
+                services: [
+                    ServiceView { name: "app", image: "ghcr.io/example/docs:latest", policy: "floating" },
+                    ServiceView { name: "postgres", image: "pgvector/pgvector:pg16", policy: "db-series" },
+                ],
+                containers: [],
+            },
+            StackView {
+                host: "worker-c",
+                name: "worker-c",
+                compose_file: "docker-compose.yml",
+                auto_update: false,
+                services: [
+                    ServiceView { name: "application", image: "ghcr.io/example/search:v3", policy: "floating" },
+                ],
+                containers: [],
+            },
+        ],
+        lint: [
+            LintItemView {
+                host: "primary",
+                stack: "docs",
+                service: "app",
+                rule: "sample",
+                severity: "warn",
+                message: "sample warning",
+            },
+        ],
+        heartbeats: [
+            AgentHeartbeat { host: "worker-c", seen_at_ns: 100, status_json: "{}" },
+        ],
+        recent_runs: [],
+        recent_commands: [],
+    }
+}
+
+test "blood-web SSR renders stacks, island markers, and zero user-written JS" {
+    let json = std.json.encode(sample_overview())
+    let html = render_page_html(json)
+    assert html.contains("<!DOCTYPE html>") || html.contains("<!doctype html>")
+    assert html.contains("docs")
+    assert html.contains("ghcr.io/example/docs:latest")
+    assert html.contains("Agent seen")
+    assert html.contains("/assets/dockd-ui.wasm")
+    assert html.contains("/assets/blood-dom.min.js")
+    assert html.contains("data-bw-island")
+    assert !html.contains("<textarea")
+    assert !html.contains("async function load")
+}
+
+test "island state reducer handles host filter, confirmation dialog, and remote command polling" {
+    let json = std.json.encode(sample_overview())
+    let s = State.from_init(json)
+    assert s.overview.stacks.len() == 2
+
+    let cmds = web.Cmds.new<Msg>()
+    let ev = web.Event { kind: 0u8, value: "" }
+
+    // Filter to worker-c
+    assert on(mut s, .FilterHost(4u8), ev, mut cmds)
+    assert s.host_filter == 4u8
+
+    // Request update opens confirmation dialog without firing fetch yet
+    assert on(mut s, .RequestUpdate(1u64), ev, mut cmds)
+    assert s.confirm_kind == .Update
+    assert cmds.host.is_empty()
+
+    // Confirming fires POST /api/action/update
+    assert on(mut s, .ConfirmPending, ev, mut cmds)
+    assert s.confirm_kind == .None
+    assert s.modal_open
+    assert !cmds.host.is_empty()
+
+    // Simulate 202 queued response from remote CT agent -> schedules 1s timer poll
+    let req_id = s.active_req_id
+    let queued_json = std.json.encode(ActionResponse {
+        queued: true,
+        command_id: 9,
+        ok: true,
+        summary: "queued",
+    })
+    cmds.clear()
+    let reply = web.FetchReply { status: 202u32, body: queued_json }
+    assert notify(mut s, .FetchOk(req_id, reply), mut cmds)
+    assert s.polling_cmd_id == 9
+    assert !cmds.host.is_empty()
+
+    // Timer fires -> polls /api/commands/9
+    cmds.clear()
+    assert notify(mut s, .Timeout(100u32), mut cmds)
+    let poll_req_id = s.active_req_id
+
+    // Agent command completes -> stops polling and displays output
+    let done_json = std.json.encode(AgentCommand {
+        id: 9,
+        created_at_ns: 0,
+        host: "worker-c",
+        action: "update",
+        stack: "worker-c",
+        apply: true,
+        status: "done",
+        output: "updated worker-c cleanly",
+    })
+    let done_reply = web.FetchReply { status: 200u32, body: done_json }
+    assert notify(mut s, .FetchOk(poll_req_id, done_reply), mut cmds)
+    assert s.polling_cmd_id == 0
+    assert s.modal_text == "updated worker-c cleanly"
+}
+
+test "wasm island host resumes SSR DOM cleanly without errors" {
+    let json = std.json.encode(sample_overview())
+    let h = web.IslandHost.new<State, Msg>(State.from_init(json))
+    let buf: [u8; 4096] = [0u8; 4096]
+    let written = h.resume_with(init, draw, mut buf)
+    assert written > 0u32
+}
+
+priv fn current_html(s: State) -> str {
+    let view = web.View.new<Msg>()
+    draw(s, mut view)
+    view.render_html(.Static)
+}
+
+test "search and host filters keep the original stack target and scope lint counts" {
+    let s = State.from_init(std.json.encode(sample_overview()))
+    let cmds = web.Cmds.new<Msg>()
+    let ev = web.Event { kind: 0u8, value: "  EXAMPLE/SEARCH " }
+    assert on(mut s, .Search, ev, mut cmds)
+    let filtered = current_html(s)
+    assert !filtered.contains("docs")
+    assert !filtered.contains("1 warning")
+    assert filtered.contains("Details for worker-c / worker-c")
+    assert on(mut s, .ToggleStack(1u64), ev, mut cmds)
+    assert current_html(s).contains("docker-compose.yml")
+    assert on(mut s, .Policy(1u8), ev, mut cmds)
+    assert current_html(s).contains("No stacks match")
+    assert on(mut s, .ResetFilters, ev, mut cmds)
+    assert on(mut s, .ToggleIssues, ev, mut cmds)
+    let issues = current_html(s)
+    assert issues.contains("sample warning")
+    assert !issues.contains("docker-compose.yml")
+    assert on(mut s, .FilterHost(4u8), ev, mut cmds)
+    assert !current_html(s).contains("1 warning")
+    assert cmds.host.is_empty()
+}
+
+test "Escape cancels rollback and late log responses cannot reopen the dialog" {
+    let s = State.from_init(std.json.encode(sample_overview()))
+    let cmds = web.Cmds.new<Msg>()
+    let ev = web.Event { kind: 5u8, value: "Escape\tEscape\t0\t0\t0" }
+    assert on(mut s, .RequestRollback(1u64), ev, mut cmds)
+    assert current_html(s).contains("worker-c / worker-c")
+    assert on(mut s, .DialogKey, ev, mut cmds)
+    assert s.confirm_kind == .None
+    assert cmds.host.is_empty()
+    assert on(mut s, .ViewLogs(1u64), ev, mut cmds)
+    let id = s.active_req_id
+    assert on(mut s, .CloseModal, ev, mut cmds)
+    assert !s.busy && !s.modal_open
+    assert !notify(mut s, .FetchOk(id, web.FetchReply { status: 200u32, body: "stale" }), mut cmds)
+}
+
+test "activity distinguishes recorded heartbeats from live status" {
+    let s = State.from_init(std.json.encode(sample_overview()))
+    s.activity = true
+    let html = current_html(s)
+    assert html.contains("1970-01-01 00:00 UTC")
+    assert html.contains("No agent commands")
+    assert !html.contains("online")
+}
+
+test "release previews format text without loading remote markup" {
+    let view = web.View.new<Msg>()
+    draw_notes(ReleaseInfo {
+        image: "repo:latest", repo: "org/repo", tag: "v1", name: "Release",
+        url: "https://github.com/org/repo/releases/tag/v1", published_at: "",
+        body: "## Changes\n- **New** <script> <!-- icon -->\n<img src='remote'>\n- cut off\n...",
+    }, mut view)
+    let html = view.render_html(.Static)
+    assert html.contains("<strong>New</strong>")
+    assert !html.contains("<script>") && !html.contains("<img")
+    assert !html.contains("cut off")
+    assert html.contains("View full release")
+}
+
+test "observer exposes samples but no live controls" {
+    let s = State.from_init(std.json.encode(sample_overview()))
+    s.overview.observe = true
+    s.host_filter = 4u8
+    s.expanded = .Some(1u64)
+    let html = current_html(s)
+    assert html.contains("Read only")
+    assert html.contains("No data")
+    assert !html.contains("Preview sync")
+    assert !html.contains("Check for updates")
+    assert !html.contains("Roll back")
+    assert !html.contains("Logs")
+}
+
+test "permanent observer stays read only across refresh and log queries" {
+    let s = State.from_init(std.json.encode(sample_overview()))
+    s.overview.live = true
+    s.overview.observe = true
+    s.expanded = .Some(0u64)
+    s.query = "docs"
+    let cmds = web.Cmds.new<Msg>()
+    let ev = web.Event { kind: 0u8, value: "" }
+    assert on(mut s, .Refresh, ev, mut cmds)
+    assert notify(mut s, .FetchOk(s.active_req_id, web.FetchReply { status: 200u32, body: std.json.encode(s.overview) }), mut cmds)
+    assert s.expanded == .Some(0u64) && s.query == "docs"
+    let html = current_html(s)
+    assert html.contains("Logs") && !html.contains("Roll back")
+    assert on(mut s, .ViewLogs(0u64), ev, mut cmds)
+    assert on(mut s, .Pause, ev, mut cmds)
+    assert !notify(mut s, .Timeout(101u32), mut cmds)
+}

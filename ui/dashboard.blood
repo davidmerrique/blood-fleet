@@ -1,0 +1,552 @@
+namespace dockd_ui
+
+// Request kind tags for correlating async `web.HostEvent.FetchOk` / `FetchErr` replies
+priv const REQ_OVERVIEW: u32 = 1u32
+priv const REQ_LOGS: u32 = 2u32
+priv const REQ_RELEASES: u32 = 3u32
+priv const REQ_ACTION: u32 = 4u32
+priv const REQ_POLL_CMD: u32 = 5u32
+
+priv const TIMER_POLL_CMD: u32 = 100u32
+
+@derive(Copy, Eq, Show)
+pub enum PendingConfirmKind {
+    None
+    Update
+    Rollback
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Refresh
+    Search
+    Policy(u8)
+    ToggleIssues
+    ResetFilters
+    ToggleStack(u64)
+    Activity(bool)
+    Updates
+    Pause
+    LogQuery
+    LogService(u64)
+    DialogKey
+    FilterHost(u8)
+    ViewLogs(u64)
+    ViewReleases(u64)
+    CheckUpdate(u64)
+    RequestUpdate(u64)
+    RequestRollback(u64)
+    ConfirmPending
+    CancelConfirm
+    SyncHost(u8)
+    CloseModal
+}
+
+pub struct State {
+    pub overview: OverviewResponse,
+    pub host_filter: u8,
+    pub query: str = "",
+    pub policy: u8 = 0u8,
+    pub issues_only: bool = false,
+    pub expanded: Option<u64> = .None,
+    pub activity: bool = false,
+    pub updates: bool = false,
+    pub log_url: str = "",
+    pub log_index: u64 = 0u64,
+    pub log_query: str = "",
+    pub log_service: str = "",
+    pub paused: bool = false,
+    pub busy: bool,
+    pub banner: str,
+    pub confirm_kind: PendingConfirmKind,
+    pub confirm_stack_idx: u64,
+    pub modal_open: bool,
+    pub modal_title: str,
+    pub modal_text: str,
+    pub modal_releases: Vec<ReleaseInfo>,
+    pub polling_cmd_id: i64,
+    pub poll_ticks_left: u32,
+    pub req_seq: u32,
+    pub active_req_id: u32,
+    pub active_req_kind: u32,
+}
+
+pub fn State.empty() -> State {
+    State {
+        overview: OverviewResponse {
+            stacks: [],
+            lint: [],
+            heartbeats: [],
+            recent_runs: [],
+            recent_commands: [],
+        },
+        host_filter: 0u8,
+        busy: false,
+        banner: "",
+        confirm_kind: .None,
+        confirm_stack_idx: 0u64,
+        modal_open: false,
+        modal_title: "",
+        modal_text: "",
+        modal_releases: [],
+        polling_cmd_id: 0,
+        poll_ticks_left: 0u32,
+        req_seq: 1u32,
+        active_req_id: 0u32,
+        active_req_kind: 0u32,
+    }
+}
+
+/// Decodes server-injected JSON initial state so SSR and WASM hydration start identical.
+pub fn State.from_init(init_json: str) -> State {
+    let base = State.empty()
+    if init_json.trim().is_empty() {
+        return base
+    }
+    let decoded: Option<OverviewResponse> = try {
+        .Some(std.json.decode<OverviewResponse>(init_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match decoded {
+        .Some(ov) => State { overview: move ov, ..base },
+        .None => base,
+    }
+}
+
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.overview.live { cmds.timeout(101u32, 3000u32) }
+    // Only fetch on mount if SSR did not pre-populate stacks
+    if s.overview.stacks.is_empty() {
+        start_overview_fetch(mut s, mut cmds)
+    }
+}
+
+priv fn next_req(mut s: State, kind: u32) -> u32 {
+    s.req_seq += 1u32
+    s.active_req_id = s.req_seq
+    s.active_req_kind = kind
+    s.req_seq
+}
+
+priv fn start_overview_fetch(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.busy = true
+    let id = next_req(mut s, REQ_OVERVIEW)
+    cmds.fetch(id, web.FetchReq.new("GET", "/api/overview"))
+}
+
+priv fn start_action_post(mut s: State, mut cmds: web.Cmds<Msg>, kind: str, host: str, stack: str, apply: bool) {
+    s.busy = true
+    s.confirm_kind = .None
+    s.modal_open = true
+    s.modal_releases = []
+    let target = if stack.is_empty() { host.clone() } else { "$host / $stack" }
+    let label = if kind == "sync" { "Sync preview" } else if !apply { "Check for updates" } else if kind == "update" { "Update" } else { "Rollback" }
+    s.modal_title = "$label · $target"
+    s.modal_text = "Running $kind on $target..."
+    s.polling_cmd_id = 0
+    s.poll_ticks_left = 0u32
+
+    let payload = std.json.encode(ActionRequest { host: host.clone(), stack: stack.clone(), apply })
+    let req = web.FetchReq.new("POST", "/api/action/$kind")
+    req.header("Content-Type", "application/json")
+    let req_with_body = web.FetchReq { body: move payload, ..req }
+    let id = next_req(mut s, REQ_ACTION)
+    cmds.fetch(id, req_with_body)
+}
+
+priv fn host_name_of_code(code: u8) -> str {
+    match code {
+        1u8 => "primary",
+        2u8 => "worker-a",
+        3u8 => "worker-b",
+        4u8 => "worker-c",
+        _ => "all",
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Updates => {
+            s.updates = true
+            s.activity = false
+            true
+        }
+        .Pause => {
+            s.paused = !s.paused
+            true
+        }
+        .LogQuery => {
+            s.log_query = ev.value.clone()
+            true
+        }
+        .LogService(i) => {
+            let services = s.overview.stacks[s.log_index].services
+            if i >= services.len() { return false }
+            let name = services[i].name
+            s.log_service = if name == s.log_service { "" } else { name.clone() }
+            true
+        }
+        .Activity(show) => {
+            s.updates = false
+            s.activity = show
+            true
+        }
+        .Search => {
+            s.query = ev.value.clone()
+            true
+        }
+        .Policy(code) => {
+            s.policy = code
+            true
+        }
+        .ToggleIssues => {
+            s.issues_only = !s.issues_only
+            true
+        }
+        .ResetFilters => {
+            s.host_filter = 0u8
+            s.policy = 0u8
+            s.query = ""
+            s.issues_only = false
+            true
+        }
+        .ToggleStack(idx) => {
+            if idx >= s.overview.stacks.len() { return false }
+            s.expanded = if s.expanded == .Some(idx) { .None } else { .Some(idx) }
+            true
+        }
+        .DialogKey => {
+            if !ev.value.starts_with("Escape\t") { return false }
+            close_dialog(mut s)
+            true
+        }
+        .Refresh => {
+            s.banner = ""
+            start_overview_fetch(mut s, mut cmds)
+            true
+        }
+        .FilterHost(code) => {
+            s.host_filter = if code == s.host_filter { 0u8 } else { code }
+            true
+        }
+        .ViewLogs(idx) => {
+            if idx >= s.overview.stacks.len() { return false }
+            let st = s.overview.stacks[idx]
+            s.busy = true
+            s.modal_open = true
+            s.modal_releases = []
+            if s.overview.live {
+                s.log_url = "/api/logs/${st.host}/${st.name}"
+                s.log_index = idx
+                s.paused = false
+                s.log_query = ""
+                s.log_service = ""
+            }
+            s.modal_title = "Logs · ${st.host} / ${st.name}"
+            s.modal_text = "Fetching logs..."
+            s.polling_cmd_id = 0
+            let id = next_req(mut s, REQ_LOGS)
+            cmds.fetch(id, web.FetchReq.new("GET", "/api/logs/${st.host}/${st.name}"))
+            true
+        }
+        .ViewReleases(idx) => {
+            if idx >= s.overview.stacks.len() { return false }
+            let st = s.overview.stacks[idx]
+            s.busy = true
+            s.modal_open = true
+            s.modal_releases = []
+            s.modal_title = "Release notes · ${st.host} / ${st.name}"
+            s.modal_text = "Checking upstream GitHub releases..."
+            s.polling_cmd_id = 0
+            let id = next_req(mut s, REQ_RELEASES)
+            cmds.fetch(id, web.FetchReq.new("GET", "/api/releases/${st.host}/${st.name}"))
+            true
+        }
+        .CheckUpdate(idx) => {
+            if idx >= s.overview.stacks.len() { return false }
+            let st = s.overview.stacks[idx]
+            start_action_post(mut s, mut cmds, "update", st.host.clone(), st.name.clone(), false)
+            true
+        }
+        .RequestUpdate(idx) => {
+            if idx >= s.overview.stacks.len() { return false }
+            s.confirm_kind = .Update
+            s.confirm_stack_idx = idx
+            true
+        }
+        .RequestRollback(idx) => {
+            if idx >= s.overview.stacks.len() { return false }
+            s.confirm_kind = .Rollback
+            s.confirm_stack_idx = idx
+            true
+        }
+        .CancelConfirm => {
+            close_dialog(mut s)
+            true
+        }
+        .ConfirmPending => {
+            let idx = s.confirm_stack_idx
+            if idx >= s.overview.stacks.len() {
+                s.confirm_kind = .None
+                return true
+            }
+            let st = s.overview.stacks[idx]
+            match s.confirm_kind {
+                .Update => start_action_post(mut s, mut cmds, "update", st.host.clone(), st.name.clone(), true),
+                .Rollback => start_action_post(mut s, mut cmds, "rollback", st.host.clone(), st.name.clone(), true),
+                .None => {}
+            }
+            true
+        }
+        .SyncHost(code) => {
+            let h = host_name_of_code(code)
+            if h == "all" { return false }
+            start_action_post(mut s, mut cmds, "sync", h, "", false)
+            true
+        }
+        .CloseModal => {
+            close_dialog(mut s)
+            true
+        }
+    }
+}
+
+// Closing an output window stops polling. An already submitted operation can still finish.
+priv fn close_dialog(mut s: State) {
+    s.log_url = ""
+    s.modal_open = false
+    s.confirm_kind = .None
+    s.modal_releases = []
+    s.modal_text = ""
+    s.polling_cmd_id = 0
+    s.poll_ticks_left = 0u32
+    if s.active_req_kind != REQ_OVERVIEW {
+        s.active_req_id = 0u32
+        s.busy = false
+    }
+}
+
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .Timeout(101u32) => {
+            cmds.timeout(101u32, 3000u32)
+            if s.busy || !s.overview.live { return false }
+            if !s.modal_open {
+                start_overview_fetch(mut s, mut cmds)
+            } else if !s.log_url.is_empty() && !s.paused {
+                s.busy = true
+                let id = next_req(mut s, REQ_LOGS)
+                cmds.fetch(id, web.FetchReq.new("GET", s.log_url))
+            }
+            false
+        }
+        .Timeout(tid) if tid == TIMER_POLL_CMD => {
+            if s.polling_cmd_id <= 0 || !s.modal_open {
+                return false
+            }
+            let cid = s.polling_cmd_id
+            let id = next_req(mut s, REQ_POLL_CMD)
+            cmds.fetch(id, web.FetchReq.new("GET", "/api/commands/$cid"))
+            true
+        }
+        .FetchOk(req_id, reply) if req_id == s.active_req_id => {
+            s.busy = false
+            handle_fetch_ok(mut s, reply, mut cmds)
+            true
+        }
+        .FetchErr(req_id, why) if req_id == s.active_req_id => {
+            s.busy = false
+            s.polling_cmd_id = 0
+            if s.modal_open {
+                s.modal_text = "Network error: $why"
+            } else {
+                s.banner = "Request failed: $why"
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn handle_fetch_ok(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) {
+    if s.active_req_kind == REQ_OVERVIEW {
+        if reply.status != 200u32 {
+            s.banner = "Failed to refresh overview (HTTP ${reply.status})"
+            return
+        }
+        let decoded: Option<OverviewResponse> = try {
+            .Some(std.json.decode<OverviewResponse>(reply.body)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match decoded {
+            .Some(ov) => {
+                // Row indices belong to this snapshot only.
+                let before = s.expanded
+                s.expanded = .None
+                if before is .Some(i) {
+                    if i < s.overview.stacks.len() {
+                        let old = s.overview.stacks[i]
+                        for j in 0..ov.stacks.len() {
+                            if old.host == ov.stacks[j].host && old.name == ov.stacks[j].name { s.expanded = .Some(j) }
+                        }
+                    }
+                }
+                s.confirm_kind = .None
+                s.overview = move ov
+                s.banner = ""
+            }
+            .None => s.banner = "Failed to decode overview JSON",
+        }
+        return
+    }
+
+    if s.active_req_kind == REQ_LOGS {
+        if s.paused { return }
+        let decoded: Option<LogsResponse> = try {
+            .Some(std.json.decode<LogsResponse>(reply.body)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match decoded {
+            .Some(lr) => {
+                if lr.queued {
+                    s.modal_text = "Queued for outbound CT agent (command #${lr.command_id})... waiting for poll."
+                    s.polling_cmd_id = lr.command_id
+                    s.poll_ticks_left = 30u32
+                    cmds.timeout(TIMER_POLL_CMD, 1000u32)
+                } else {
+                    s.modal_text = if lr.logs.is_empty() { "(no log lines)" } else { lr.logs }
+                }
+            }
+            .None => s.modal_text = reply.body.clone(),
+        }
+        return
+    }
+
+    if s.active_req_kind == REQ_RELEASES {
+        let decoded: Option<ReleasesResponse> = try {
+            .Some(std.json.decode<ReleasesResponse>(reply.body)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match decoded {
+            .Some(rr) => {
+                if rr.releases.is_empty() {
+                    s.modal_releases = []
+                    s.modal_text = "No GitHub release metadata available for this stack."
+                } else {
+                    s.modal_releases = move rr.releases
+                    s.modal_text = ""
+                }
+            }
+            .None => s.modal_text = reply.body.clone(),
+        }
+        return
+    }
+
+    if s.active_req_kind == REQ_ACTION {
+        let decoded: Option<ActionResponse> = try {
+            .Some(std.json.decode<ActionResponse>(reply.body)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match decoded {
+            .Some(ar) => {
+                if ar.queued {
+                    s.modal_text = "Queued for outbound CT agent (command #${ar.command_id})... waiting for poll."
+                    s.polling_cmd_id = ar.command_id
+                    s.poll_ticks_left = 30u32
+                    cmds.timeout(TIMER_POLL_CMD, 1000u32)
+                } else {
+                    s.modal_text = ar.summary
+                }
+            }
+            .None => s.modal_text = reply.body.clone(),
+        }
+        return
+    }
+
+    if s.active_req_kind == REQ_POLL_CMD {
+        let decoded: Option<AgentCommand> = try {
+            .Some(std.json.decode<AgentCommand>(reply.body)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match decoded {
+            .Some(cmd) => {
+                if cmd.status == "done" || cmd.status == "failed" {
+                    s.polling_cmd_id = 0
+                    s.poll_ticks_left = 0u32
+                    s.modal_title = "${cmd.action}: ${cmd.host}/${cmd.stack} (${cmd.status})"
+                    s.modal_text = if cmd.output.is_empty() { "(empty output)" } else { cmd.output }
+                } else if s.poll_ticks_left > 0u32 {
+                    s.poll_ticks_left -= 1u32
+                    cmds.timeout(TIMER_POLL_CMD, 1000u32)
+                } else {
+                    s.polling_cmd_id = 0
+                    s.modal_text = "Timed out waiting for CT agent to claim command #${cmd.id}."
+                }
+            }
+            .None => {
+                s.polling_cmd_id = 0
+                s.modal_text = reply.body.clone()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood Semantic DOM View (rendered identically on Server SSR & Browser WASM)
+// ---------------------------------------------------------------------------
+
+priv fn host_has_heartbeat(hbs: Vec<AgentHeartbeat>, host: str) -> bool {
+    for hb in hbs {
+        if hb.host == host { return true }
+    }
+    false
+}
+
+priv fn stack_lint_count(lints: Vec<LintItemView>, host: str, stack: str) -> u64 {
+    let n: u64 = 0u64
+    for f in lints {
+        if f.host == host && f.stack == stack { n += 1u64 }
+    }
+    n
+}
+
+priv fn host_code_of(host: str) -> u8 {
+    match host {
+        "primary" => 1u8,
+        "worker-a" => 2u8,
+        "worker-b" => 3u8,
+        "worker-c" => 4u8,
+        _ => 0u8,
+    }
+}
+
+/// Renders the complete SSR HTML5 document embedding the resumable `dockd-ui.wasm` island.
+/// Zero user-written JavaScript; `blood-dom.min.js` adopts the server-rendered DOM nodes in place.
+pub fn render_page_html(overview_json: str) -> str {
+    let head = web.Head.new("dockd · Stacks")
+    head.viewport = "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    head.theme_color = "#111214"
+    head.color_scheme = "dark"
+    head.inline_css.push(dashboard_css())
+
+    let page = web.View.new<u8>()
+    let spec = web.IslandSpec {
+        name: "dockd",
+        src: "/assets/dockd-ui.wasm",
+        trigger: .Load,
+        state: overview_json.clone(),
+        class_name: "dockd-island",
+        resume: true,
+    }
+    page.island_of(spec, State.from_init, draw)
+
+    let doc = web.Document.from_view(move head, page)
+    let configured = web.Document { runtime_src: "/assets/blood-dom.min.js", ..doc }
+    configured.render()
+}

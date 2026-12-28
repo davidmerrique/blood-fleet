@@ -1,0 +1,322 @@
+namespace dockd
+
+/// Target Docker host in the four-host deployment topology.
+@derive(Copy, Eq, Show)
+pub enum HostTarget {
+    Primary,
+    WorkerA,
+    WorkerB,
+    WorkerC,
+}
+
+pub fn HostTarget.from_name(s: str) -> Option<HostTarget> {
+    match s {
+        "primary" => .Some(.Primary),
+        "worker-a" => .Some(.WorkerA),
+        "worker-b" => .Some(.WorkerB),
+        "worker-c" => .Some(.WorkerC),
+        _ => .None,
+    }
+}
+
+pub fn HostTarget.name(h: HostTarget) -> str {
+    match h {
+        .Primary => "primary",
+        .WorkerA => "worker-a",
+        .WorkerB => "worker-b",
+        .WorkerC => "worker-c",
+    }
+}
+
+/// Subdirectory inside the deployment git repo for this host.
+pub fn HostTarget.repo_subdir(h: HostTarget) -> str {
+    match h {
+        .Primary => "stacks",
+        .WorkerA => "stacks-worker-a",
+        .WorkerB => "stacks-worker-b",
+        .WorkerC => "stacks-worker-c",
+    }
+}
+
+/// Mount that must be healthy before mutating containers on this host.
+pub fn HostTarget.required_mount(h: HostTarget) -> Option<str> {
+    match h {
+        .Primary => .Some("/mnt/shared"),
+        .WorkerC => .Some("/mnt/archive"),
+        .WorkerA => .None,
+        .WorkerB => .None,
+    }
+}
+
+pub fn all_hosts() -> Vec<HostTarget> {
+    let out: Vec<HostTarget> = [.Primary, .WorkerA, .WorkerB, .WorkerC]
+    out
+}
+
+/// Update policy derived from an image reference.
+@derive(Copy, Eq, Show)
+pub enum ImagePolicy {
+    /// Locally built image (`local/*`), never pulled from a registry.
+    LocalOnly,
+    /// Explicitly pinned to an immutable `@sha256:...` digest.
+    DigestPinned,
+    /// Database image pinned within its major series (e.g. `pgvector:pg16`, `postgres:17-alpine`).
+    MajorPinnedDb,
+    /// Floating application tag (`:latest` or upstream major).
+    Floating,
+}
+
+pub fn ImagePolicy.label(p: ImagePolicy) -> str {
+    match p {
+        .LocalOnly => "local",
+        .DigestPinned => "digest",
+        .MajorPinnedDb => "db-series",
+        .Floating => "floating",
+    }
+}
+
+/// Returns true if an image reference may ever be pulled from an upstream registry.
+pub fn ImagePolicy.allows_registry_pull(p: ImagePolicy) -> bool {
+    match p {
+        .LocalOnly => false,
+        .DigestPinned | .MajorPinnedDb | .Floating => true,
+    }
+}
+
+/// Returns true if the repository name looks like a stateful database/queue engine.
+pub fn is_database_image(image: str) -> bool {
+    let repo = image_repo_part(image)
+    repo.ends_with("/postgres")
+        || repo == "postgres"
+        || repo.contains("pgvector")
+        || repo.ends_with("/mariadb")
+        || repo == "mariadb"
+        || repo.ends_with("/mysql")
+        || repo == "mysql"
+        || repo.ends_with("/mongo")
+        || repo == "mongo"
+        || repo.ends_with("/valkey")
+        || repo == "valkey"
+        || repo.ends_with("/redis")
+        || repo == "redis"
+}
+
+pub fn image_repo_part(image: str) -> str {
+    let no_digest = try {
+        let idx = image.find("@")?
+        image[0..idx].clone()
+    } catch {
+        NotFound { .. } => image.clone(),
+    }
+    let slash: u8 = '/'
+    let colon: u8 = ':'
+    let last_slash = find_last_byte(no_digest, slash)
+    let last_colon = find_last_byte(no_digest, colon)
+    match (last_slash, last_colon) {
+        (.Some(sl), .Some(co)) if co > sl => no_digest[0..co].clone(),
+        (.None, .Some(co)) => no_digest[0..co].clone(),
+        _ => no_digest,
+    }
+}
+
+pub fn image_tag_part(image: str) -> str {
+    let no_digest = try {
+        let idx = image.find("@")?
+        image[0..idx].clone()
+    } catch {
+        NotFound { .. } => image.clone(),
+    }
+    let slash: u8 = '/'
+    let colon: u8 = ':'
+    let last_slash = find_last_byte(no_digest, slash)
+    let last_colon = find_last_byte(no_digest, colon)
+    match (last_slash, last_colon) {
+        (.Some(sl), .Some(co)) if co > sl => no_digest[(co + 1)..no_digest.len()].clone(),
+        (.None, .Some(co)) => no_digest[(co + 1)..no_digest.len()].clone(),
+        _ => "latest",
+    }
+}
+
+priv fn find_last_byte(s: str, needle: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Classifies an image reference into its update policy.
+pub fn classify_image(image: str) -> ImagePolicy {
+    if image.starts_with("local/") {
+        return .LocalOnly
+    }
+    if image.contains("@sha256:") {
+        return .DigestPinned
+    }
+    if is_database_image(image) {
+        let tag = image_tag_part(image)
+        if tag != "latest" {
+            return .MajorPinnedDb
+        }
+    }
+    .Floating
+}
+
+@derive(Eq, Show)
+pub struct ServiceSpec {
+    pub name: str,
+    pub image: str,
+    pub policy: ImagePolicy,
+    pub has_build: bool,
+    pub has_no_new_privs: bool,
+    pub ports: Vec<str>,
+    pub env_files: Vec<str>,
+    pub volumes: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct StackSpec {
+    pub host: HostTarget,
+    pub name: str,
+    pub compose_file: str,
+    pub declared_name: Option<str>,
+    pub auto_update: bool,
+    pub has_build: bool,
+    pub has_sibling_compose: bool,
+    pub services: Vec<ServiceSpec>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LintSeverity {
+    Error,
+    Warn,
+}
+
+@derive(Eq, Show)
+pub struct LintFinding {
+    pub host: HostTarget,
+    pub stack: str,
+    pub service: str,
+    pub rule: str,
+    pub severity: LintSeverity,
+    pub message: str,
+}
+
+/// Reconciler lifecycle phase for a single stack.
+/// Model-checked with `pkg/verify` to prove mutual exclusion, mount safety,
+/// dirty-tree blocking, and rollback digest guarantees.
+@derive(Copy, Eq, Hash, Show)
+pub enum StackPhase {
+    Idle,
+    Syncing,
+    Updating,
+    RollingBack,
+    BlockedDirty,
+    BlockedMount,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StackState {
+    pub phase: StackPhase,
+    pub mount_ok: bool,
+    pub git_dirty: bool,
+    pub has_saved_digest: bool,
+    pub active_ops: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InitialGuards {
+    pub mount_ok: bool,
+    pub git_dirty: bool,
+}
+
+pub fn StackState.initial(guards: InitialGuards) -> StackState {
+    StackState {
+        phase: .Idle,
+        mount_ok: guards.mount_ok,
+        git_dirty: guards.git_dirty,
+        has_saved_digest: false,
+        active_ops: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StackEvent {
+    BeginSync,
+    FinishSync,
+    BeginUpdate,
+    RecordDigestAndApply,
+    FinishUpdateOk,
+    UpdateFailed,
+    FinishRollback,
+    MountLost,
+    MountRestored,
+    TreeDirtied,
+    TreeCleaned,
+}
+
+/// Pure state transition function for a single stack reconciler.
+pub fn step_stack(s: StackState, ev: StackEvent) -> Option<StackState> {
+    match ev {
+        .MountLost => {
+            if s.active_ops > 0 { return .None }
+            .Some(StackState { phase: .BlockedMount, mount_ok: false, ..s })
+        }
+        .MountRestored => {
+            if s.mount_ok { return .None }
+            let next_phase = if s.git_dirty { StackPhase.BlockedDirty } else { StackPhase.Idle }
+            .Some(StackState { phase: next_phase, mount_ok: true, ..s })
+        }
+        .TreeDirtied => {
+            if s.active_ops > 0 { return .None }
+            let next_phase = if !s.mount_ok { StackPhase.BlockedMount } else { StackPhase.BlockedDirty }
+            .Some(StackState { phase: next_phase, git_dirty: true, ..s })
+        }
+        .TreeCleaned => {
+            if !s.git_dirty { return .None }
+            let next_phase = if !s.mount_ok { StackPhase.BlockedMount } else { StackPhase.Idle }
+            .Some(StackState { phase: next_phase, git_dirty: false, ..s })
+        }
+        .BeginSync => {
+            if s.active_ops > 0 { return .None }
+            if !s.mount_ok {
+                return .Some(StackState { phase: .BlockedMount, ..s })
+            }
+            if s.git_dirty {
+                return .Some(StackState { phase: .BlockedDirty, ..s })
+            }
+            if !(s.phase is .Idle) { return .None }
+            .Some(StackState { phase: .Syncing, active_ops: 1, ..s })
+        }
+        .FinishSync => {
+            if !(s.phase is .Syncing) { return .None }
+            .Some(StackState { phase: .Idle, active_ops: 0, ..s })
+        }
+        .BeginUpdate => {
+            if s.active_ops > 0 { return .None }
+            if !s.mount_ok {
+                return .Some(StackState { phase: .BlockedMount, ..s })
+            }
+            if !(s.phase is .Idle) { return .None }
+            .Some(StackState { phase: .Updating, active_ops: 1, has_saved_digest: false, ..s })
+        }
+        .RecordDigestAndApply => {
+            if !(s.phase is .Updating) || s.has_saved_digest { return .None }
+            .Some(StackState { has_saved_digest: true, ..s })
+        }
+        .FinishUpdateOk => {
+            if !(s.phase is .Updating) || !s.has_saved_digest { return .None }
+            .Some(StackState { phase: .Idle, active_ops: 0, ..s })
+        }
+        .UpdateFailed => {
+            if !(s.phase is .Updating) || !s.has_saved_digest { return .None }
+            .Some(StackState { phase: .RollingBack, active_ops: 1, ..s })
+        }
+        .FinishRollback => {
+            if !(s.phase is .RollingBack) { return .None }
+            .Some(StackState { phase: .Idle, active_ops: 0, ..s })
+        }
+    }
+}
