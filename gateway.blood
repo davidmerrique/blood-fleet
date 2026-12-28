@@ -51,7 +51,7 @@ priv fn fleet(p: Paths) -> blood_fleet_ui.OverviewResponse needs { std.sys.Fs, s
             row.editor = ""
             if connection == "Online" && report.mount_ok && age("${p.runtime}/online-$host") < 30 {
                 let policy = edit_policy("${p.keys}/editor-$host") ?? EditPolicy {}
-                if policy.stack == st.name { row.editor = policy.mode.clone() }
+                row.editor = edit_modes(policy, st.name)
             }
             view.stacks.push(move row)
         }

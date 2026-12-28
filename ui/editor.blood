@@ -3,7 +3,7 @@ namespace blood_fleet_ui
 priv const REQ_EDIT: u32 = 6u32
 
 priv fn send_edit(mut s: State, mut cmds: web.Cmds<Msg>, phase: str) {
-    let payload = Edit { phase: phase.clone(), id: s.draft.id.clone() }
+    let payload = Edit { mode: if s.edit_tags { "tags" } else { "files" }, phase: phase.clone(), id: s.draft.id.clone() }
     if phase == "preview" {
         payload.tag = s.draft.tag.clone()
         payload.compose = s.draft.compose.clone()
@@ -50,7 +50,7 @@ priv fn receive_edit(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg
 }
 
 priv fn draw_editor(s: State, mut v: web.View<Msg>) {
-    let tags = s.overview.stacks[s.edit_index].editor == "tags"
+    let tags = s.edit_tags
     let edit = s.draft
     v.div { v =>
         v.class("body editor")
@@ -83,8 +83,8 @@ priv fn draw_editor(s: State, mut v: web.View<Msg>) {
                     v.id("yaml"); v.attr("rows", "11"); v.attr("spellcheck", "false")
                     v.value_prop(edit.compose); v.on_input(.EditCompose)
                 }
-                v.el("label") { v => v.attr("for", "env"); v.text(".env") }
-                v.small { v => v.text("Keep <unchanged> to preserve a value. Removing a line removes that variable.") }
+                v.el("label") { v => v.attr("for", "env"); v.text(if edit.env_label.is_empty() { ".env" } else { edit.env_label }) }
+                v.small { v => v.text(if edit.env_label == ".env (new)" { "No .env exists. Add KEY=value lines to create it on Apply. Compose must reference the variables to use them." } else { "Values are masked. Keep <unchanged> to preserve a value. Removing a line removes that variable." }) }
                 v.el("textarea") { v =>
                     v.id("env"); v.attr("rows", "5"); v.attr("spellcheck", "false")
                     v.value_prop(edit.env); v.on_input(.EditEnv)
@@ -105,7 +105,7 @@ priv fn draw_editor(s: State, mut v: web.View<Msg>) {
             v.pre { v => v.text(edit.detail) }
             if tags && edit.tag == "latest" { v.el("p") { v => v.class("caution"); v.text("The latest tag can move between releases.") } }
             v.el("p") { v =>
-                v.text("Apply pulls the images, saves a file backup and recreates affected services. Check release notes and back up your data first. File backups cannot reverse database migrations.")
+                v.text(if tags { "Apply pulls the images, saves a file backup and recreates affected services. Check release notes and back up your data first. File backups cannot reverse database migrations." } else { "Apply backs up the project files, saves your changes and runs Compose. Affected services may restart. File backups do not include application data." })
             }
             v.div { v =>
                 v.class("buttons")

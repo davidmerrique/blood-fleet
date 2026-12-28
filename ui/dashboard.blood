@@ -18,7 +18,7 @@ pub enum PendingConfirmKind {
 
 @derive(Copy, Eq, Show)
 pub enum Msg {
-    EditStack(u64)
+    EditStack(u64, bool)
     EditTag
     EditCompose
     EditEnv
@@ -52,6 +52,7 @@ pub enum Msg {
 
 pub struct State {
     pub overview: OverviewResponse,
+    pub edit_tags: bool = false,
     pub editing: bool = false,
     pub draft: Edit = Edit {},
     pub pending_edit: str = "",
@@ -182,13 +183,15 @@ priv fn host_name_of_code(code: u8) -> str {
 
 pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match msg {
-        .EditStack(idx) => {
+        .EditStack(idx, tags) => {
             if idx >= s.overview.stacks.len() || s.overview.stacks[idx].editor.is_empty() { return false }
             let item = s.overview.stacks[idx]
+            s.edit_tags = tags
             s.editing = true
             s.edit_index = idx
             s.modal_open = true
-            s.modal_title = "Edit · ${item.host} / ${item.name}"
+            let title = if tags { "Change tag" } else { "Edit files" }
+            s.modal_title = "$title · ${item.host} / ${item.name}"
             s.edit_url = "/api/edit/${item.host}/${item.name}"
             s.draft = Edit {}
             s.old_tag = ""

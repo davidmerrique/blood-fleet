@@ -33,8 +33,19 @@ priv fn shareable_yaml(text: str) -> bool {
         std.text.push_char(mut lower, std.text.Char(if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }))
     }
     for line in lower.split("\n") {
-        for word in ["password", "token", "secret", "private key", "api_key", "apikey", "authkey", "credential", "://"] {
-            if line.contains(word) && !line.trim().ends_with("}") { return false }
+        let row = line.trim()
+        // Only inspect the URL itself. Health checks can contain a later ternary.
+        if row.contains("://") {
+            for token in row.replace("'", " ").replace("\"", " ").split(" ") {
+                if token.contains("://") && (token.contains("@") || token.contains("?")) { return false }
+            }
+        }
+        if row.starts_with("#") && !row.contains("=") { continue }
+        if row.starts_with("- /") && !row.contains("=") { continue }
+        for word in ["password", "token", "secret", "private key", "api_key", "apikey", "authkey", "credential"] {
+            if !row.contains(word) { continue }
+            if row.contains("$${") && row.ends_with("}") && !row.contains(":-") { continue }
+            return false
         }
     }
     true
@@ -51,14 +62,19 @@ priv fn env_name(line: str) -> str fails { OpsError } {
 priv fn editor_env(raw: str, original: str, hide: bool) -> str fails { OpsError } {
     let seen: Set<str> = Set.new()
     let rows: Vec<str> = []
+    let comments: Vec<str> = []
+    if !hide {
+        for line in original.split("\n") { if line.trim().starts_with("#") { comments.push(line.clone()) } }
+    }
+    let comment = 0u64
     for line in raw.split("\n") {
         if line.trim().is_empty() { rows.push(line.clone()); continue }
         if line.trim().starts_with("#") {
             if hide { rows.push("# $MASK"); continue }
             if line != "# $MASK" { fail invalid() }
-            let old = original.split("\n")
-            if rows.len() >= old.len() || !old[rows.len()].trim().starts_with("#") { fail invalid() }
-            rows.push(old[rows.len()].clone())
+            if comment >= comments.len() { fail invalid() }
+            rows.push(comments[comment].clone())
+            comment += 1
             continue
         }
         let key = env_name(line)?
@@ -77,6 +93,7 @@ priv fn editor_env(raw: str, original: str, hide: bool) -> str fails { OpsError 
             rows.push(line.clone())
         }
     }
+    if comment != comments.len() { fail invalid() }
     std.text.join(rows, "\n")
 }
 
@@ -95,10 +112,23 @@ priv struct EditFiles {
     file: str,
     compose: str,
     env: str,
+    env_path: str = "",
+    external: bool = false,
+    exists: bool = true,
+}
+
+priv fn env_label(files: EditFiles) -> str {
+    if files.external { return files.env_path.clone() }
+    if files.exists { ".env" } else { ".env (new)" }
+}
+
+priv fn env_matches(files: EditFiles) -> bool needs { std.sys.Fs } fails { OpsError } {
+    if !files.exists { return !path_exists(files.env_path) }
+    read_text(files.env_path)? == files.env
 }
 
 priv fn read_project(root: str, host: HostTarget, stack: str) -> EditFiles
-    needs { RepoRead, std.sys.Fs, std.sys.Process, HostGuard } fails { OpsError }
+    needs { RepoRead, std.sys.Fs, std.sys.Process, std.sys.Env, HostGuard } fails { OpsError }
 {
     if host.required_mount() is .Some(mount) {
         if !HostGuard.is_mounted(mount) { fail invalid() }
@@ -107,20 +137,42 @@ priv fn read_project(root: str, host: HostTarget, stack: str) -> EditFiles
     let dir = std.path.join(std.path.join(root, stack_subdir(root, host)), stack)
     if sibling || !dir.starts_with("/") || compose.len() > 64000 { fail invalid() }
     let _ = run_cmd(dir, "test", ["!", "-L", dir.clone()])?
-    for item in [file.clone(), ".env"] {
-        let _ = run_cmd(dir, "test", ["!", "-L", item.clone()])?
-        let _ = run_cmd(dir, "test", ["-f", item.clone()])?
-    }
+    let _ = run_cmd(dir, "test", ["!", "-L", file.clone()])?
+    let _ = run_cmd(dir, "test", ["-f", file.clone()])?
+    let local = "$dir/.env"
+    let base = std.sys.Env.var("BLOOD_FLEET_ENV_DIR") ?? ""
+    let shared = "$base/$stack.env"
+    let external = base.starts_with("/") && path_exists(shared) && compose.contains(shared)
+    if external && path_exists(local) { fail invalid() }
+    let env_path = if external { shared.clone() } else { local.clone() }
+    let _ = run_cmd(dir, "test", ["!", "-L", env_path.clone()])?
+    let exists = path_exists(env_path)
+    if exists { let _ = run_cmd(dir, "test", ["-f", env_path.clone()])? }
     for extra in ["compose.yml", "docker-compose.yaml", "compose.override.yaml", "compose.override.yml", "docker-compose.override.yml", "docker-compose.override.yaml"] {
         if path_exists("$dir/$extra") { fail invalid() }
     }
-    let env = read_text("$dir/.env")?
+    let env = if exists { read_text(env_path)? } else { "" }
     if env.len() > 32000 { fail invalid() }
-    EditFiles { dir, file, compose, env }
+    EditFiles { dir, file, compose, env, env_path, external, exists }
 }
 
 priv fn compose_args(files: EditFiles, work: str) -> Vec<str> {
-    ["compose", "--project-directory", files.dir.clone(), "--env-file", "$work/.env", "-f", "$work/${files.file}"]
+    let source = if files.external || (work == files.dir && !files.exists) { "/dev/null" } else { "$work/.env" }
+    ["compose", "--project-directory", files.dir.clone(), "--env-file", source, "-f", "$work/${files.file}"]
+}
+
+// Validate service env_file contents against the draft, without returning resolved secrets.
+priv fn validate_draft(files: EditFiles, work: str, yaml: str) needs { std.sys.Fs, std.sys.Process } fails { OpsError } {
+    let check = "$work/validate.yaml"
+    let source = if files.external { "/dev/null" } else { "$work/.env" }
+    let draft = if files.external {
+        if !yaml.contains(files.env_path) { fail invalid() }
+        yaml.replace(files.env_path, "$work/.env")
+    } else { yaml.clone() }
+    put_text(check, draft)?
+    defer discard_file(check)
+    let _ = run_cmd(files.dir, "docker", ["compose", "--project-directory", files.dir.clone(), "--env-file", source,
+        "-f", check.clone(), "config", "-q"])?
 }
 
 priv fn rendered_project(files: EditFiles, work: str) -> str needs { std.sys.Process } fails { OpsError } {
@@ -147,7 +199,7 @@ priv fn compare_projects(policy: EditPolicy, host: HostTarget, files: EditFiles,
     for svc in spec.services {
         if !safe_target(svc.name) { fail invalid() }
         let old = resolved_image(before, svc.name)?
-        let new = resolved_image(after, svc.name)?
+        let new = if policy.mode == "tags" { resolved_image(after, svc.name)? } else { resolved_image(after, svc.name) ?? "(removed)" }
         if old == new { continue }
         if policy.mode == "tags" {
             let current = version_value(files.env, policy.key)?

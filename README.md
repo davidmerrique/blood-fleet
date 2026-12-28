@@ -95,12 +95,26 @@ Expand an enabled stack and choose **Change tag**. Enter a tag or choose **Use l
 
 ![Review of linked image changes using sample data](docs/tag-review.png)
 
-The optional worker supports one project per host with one Compose file and a regular `.env`. For example, two images using `${APP_VERSION:-stable}` and `${APP_VERSION:-stable}-gpu` can share a plain `APP_VERSION=v3` assignment. Tags must change together and preserve repository names and variant suffixes. Digest pins, build targets, overrides, stale previews and changes to other Compose fields are rejected in tag mode.
+The optional worker supports one named project or every reported project on its host. Each project needs a single Compose file. Tag changes require an existing local `.env`. For example, two images using `${APP_VERSION:-stable}` and `${APP_VERSION:-stable}-gpu` can share a plain `APP_VERSION=v3` assignment. Tags must change together and preserve repository names and variant suffixes. Digest pins, build targets, overrides, stale previews and changes to other Compose fields are rejected in tag mode.
 
 1. Register the owner first. Use a dedicated trusted host and a locally managed project outside Git sync. Generate a fresh 32-byte random hex token for this worker. Keep the same root-only policy file on the worker and gateway, separate from all observer credentials. Its single line has four space-separated fields, for example `docs APP_VERSION tags <token>`. Replace the placeholder. Keys must end in `_TAG` or `_VERSION`.
 2. On the worker install the policy at `/etc/blood-fleet/editor` and the optional `deploy/manage/blood-fleet-editor.service`. Its default project path is `/opt/stacks/docs` for that example. In a systemd drop-in grant `ReadWritePaths=/opt/stacks/docs` under `[Service]` for the selected directory only. Verify the required mount, hostname, Compose support and private registry access before starting the unit.
 3. On the gateway load the matching policy with a systemd service drop-in such as `LoadCredential=editor-worker-a:/etc/blood-fleet/editor-worker-a` under `[Service]`. Reload systemd, restart the gateway and start the editor worker. It polls outbound over HTTPS. Stop it and remove the policy on both ends to revoke access. Reviews expire after five minutes. An interrupted update needs a manual status check.
-4. To opt into full file editing instead, use `docs _ files <token>` with a new token on both ends. **Treat file access as Docker host administrator access.** The Compose text is sent to the authenticated browser. Keep secrets out of YAML. The environment editor masks single-line assignments with `<unchanged>`. Keep the placeholder to retain an existing value or replace it to set a new one. Multiline values and Docker control variables are unsupported. File mode pulls and reconciles the project. Synchronize your private source of truth separately.
+4. For full editing, provision a separate worker credential per host and install its matching copy on the gateway. Use the following formats with a real token in place of the placeholder. Grant the worker write access only to the project and environment directories you intend to manage.
+
+| Policy line | Access |
+| --- | --- |
+| `docs _ files <token>` | Edit files for the docs project |
+| `* _ files <token>` | Edit files for all reported projects on the host, including future ones |
+| `* docs:APP_VERSION files <token>` | Edit all projects and keep the docs tag shortcut |
+
+**Treat Compose editing as Docker administrator access.** Only enable this for a trusted owner on a private network. The browser receives the Compose text. Keep credentials out of YAML. The environment editor masks single-line assignments with `<unchanged>`. Preserve the placeholder to keep the value. Replace it to set a new value or delete the assignment to remove it. Keep masked comments in their original order. Multiline values and Docker control variables are unsupported.
+
+![Editing Compose and masked environment values using example data](docs/editor.png)
+
+Expand a project and choose **Edit files**. A missing local `.env` is created with private permissions only when you apply a nonempty draft. To edit an existing external environment file, set `BLOOD_FLEET_ENV_DIR` on the worker to a trusted absolute directory. The matching `<project>.env` must be referenced by the Compose file. Editing stops if both local and external sources exist.
+
+**Review changes** validates the draft with Compose. Each host handles one draft at a time. Opening a different project invalidates the previous draft. **Apply** checks the original files again, fetches missing images, saves backups and runs Compose. File edits keep existing local images. Use a separate image update to refresh floating tags.
 
 ## Optional operations
 

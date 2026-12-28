@@ -146,6 +146,7 @@ dialog:has(.editor) {width:min(630px,94%)}
 .editor {display:grid;gap:16px;min-width:0}
 .editor p,.editor pre {margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .editor small,.editor p {color:var(--muted);line-height:1.55}
+.editor label {font-weight:600;overflow-wrap:anywhere}
 .editor .buttons {margin:0;gap:10px}
 .editor .tagline {display:flex;gap:8px}
 .editor .tagline .btn {white-space:nowrap}
@@ -253,6 +254,7 @@ pre {background:#101114;padding:16px;border-radius:9px;white-space:pre-wrap;over
   .service {grid-template-columns:minmax(0,1fr) auto;gap:4px}
   .service code {grid-area:2/1/3/3}
   .service span {grid-area:1/2}
+  .actions:has(button:nth-of-type(4)) {flex-wrap:wrap}
   .actions code {width:100%}
   .actions .action {flex:auto;padding:0 8px;font-size:12px}
   .body {padding:14px}

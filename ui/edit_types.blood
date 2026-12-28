@@ -2,6 +2,9 @@ namespace blood_fleet_ui
 
 @derive(Eq, Show, std.Json)
 pub struct Edit {
+    pub stack: str = "",
+    pub mode: str = "",
+    pub env_label: str = "",
     pub phase: str = "",
     pub id: str = "",
     pub tag: str = "",

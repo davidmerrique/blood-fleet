@@ -31,18 +31,19 @@ priv fn stage_edit(p: Paths, policy: EditPolicy, host: HostTarget, files: EditFi
     if env == files.env && yaml == files.compose { fail invalid() }
     put_text("$work/.env", env)?
     put_text("$work/${files.file}", yaml)?
+    validate_draft(files, work, yaml)?
     let before = rendered_project(files, files.dir)?
     let after = rendered_project(files, work)?
     let plan = compare_projects(policy, host, files, before, after, edit.tag)?
     if files.compose != yaml { plan.summary.push("${files.file} · ${changed_lines(files.compose, yaml)}\n") }
-    if files.env != env { plan.summary.push(".env · ${changed_lines(files.env, env)}\n") }
+    if files.env != env { plan.summary.push("${env_label(files)} · ${changed_lines(files.env, env)}\n") }
     put_text("$work/rendered", after)?
     plan
 }
 
 priv fn same_project(files: EditFiles, work: str) -> bool needs { std.sys.Fs } fails { OpsError } {
     files.compose == read_text("$work/base-yaml")? && files.env == read_text("$work/base-env")? &&
-        files.file == read_text("$work/base-file")?
+        files.file == read_text("$work/base-file")? && env_label(files) == read_text("$work/base-source")?
 }
 
 priv struct Replacement { original: str, next: str }
@@ -74,28 +75,62 @@ priv fn apply_edit(p: Paths, policy: EditPolicy, host: HostTarget, files: EditFi
     let after = rendered_project(files, work)?
     if read_text("$work/rendered")? != after { fail invalid() }
     let plan = compare_projects(policy, host, files, before, after, tag)?
+    validate_draft(files, work, yaml)?
     let pull = compose_args(files, work)
-    for arg in ["pull", "--policy", "always"] { pull.push(arg.clone()) }
-    if policy.mode == "tags" { for name in plan.services { pull.push(name.clone()) } }
-    let _ = try { run_cmd(dir, "docker", pull)? } catch {
-        OpsError { .. } => return "Pull failed. Check that every image tag exists and the registry is reachable. Files unchanged."
+    if policy.mode == "tags" {
+        for arg in ["pull", "--policy", "always"] { pull.push(arg.clone()) }
+        for name in plan.services { pull.push(name.clone()) }
+        let _ = try { run_cmd(dir, "docker", pull)? } catch {
+            OpsError { .. } => return "Pull failed. Check that every image tag exists and the registry is reachable. Files unchanged."
+        }
+    } else {
+        // Keep locally available images, including private builds, on file-only edits.
+        let images = compose_args(files, work)
+        images.push("config")
+        images.push("--images")
+        for image in run_cmd(dir, "docker", images)?.split("\n") {
+            let name = image.trim()
+            if name.is_empty() { continue }
+            let present = try { let _ = run_cmd(dir, "docker", ["image", "inspect", "--format", "{{.Id}}", "--", name.clone()])?; true }
+                catch { OpsError { .. } => false }
+            if present { continue }
+            if name.starts_with("local/") { return "Local image unavailable. Files unchanged." }
+            let _ = try { run_cmd(dir, "docker", ["pull", "--", name.clone()])? } catch {
+                OpsError { .. } => return "Image unavailable. Files unchanged."
+            }
+        }
     }
     if host.required_mount() is .Some(mount) {
         if !HostGuard.is_mounted(mount) { fail invalid() }
     }
-    if read_text("$dir/.env")? != files.env || read_text("$dir/${files.file}")? != files.compose { fail invalid() }
+    if !env_matches(files)? || read_text("$dir/${files.file}")? != files.compose { fail invalid() }
     let backup = "${p.state}/before-$id"
     let _ = run_cmd("", "mkdir", ["-m", "700", backup.clone()])?
-    put_text("$backup/.env", files.env)?
+    put_text("$backup/project", "$dir\n${files.env_path}\n")?
+    if files.exists { put_text("$backup/.env", files.env)? } else { put_text("$backup/env-absent", "1")? }
     put_text("$backup/${files.file}", files.compose)?
-    replace_edit("$dir/.env", Replacement { original: files.env.clone(), next: env.clone() }, id)?
+    let created = !files.exists && !env.is_empty()
+    if created {
+        // Publish the new file without overwriting a concurrently created .env.
+        let tmp = "$dir/.env.blood-fleet-$id"
+        let _ = run_cmd("", "install", ["-m", "600", "$work/.env", tmp.clone()])?
+        defer discard_file(tmp)
+        let _ = run_cmd("", "ln", ["-T", tmp.clone(), files.env_path.clone()])?
+    } else if files.exists {
+        replace_edit(files.env_path, Replacement { original: files.env.clone(), next: env.clone() }, id)?
+    }
     try { replace_edit("$dir/${files.file}", Replacement { original: files.compose.clone(), next: yaml.clone() }, id)? } catch {
         OpsError { .. } => {
-            replace_edit("$dir/.env", Replacement { original: env.clone(), next: files.env.clone() }, id)?
+            if created {
+                if read_text(files.env_path)? == env { consume(files.env_path)? }
+            } else if files.exists {
+                replace_edit(files.env_path, Replacement { original: env.clone(), next: files.env.clone() }, id)?
+            }
             fail invalid()
         }
     }
-    let up = compose_args(files, dir)
+    let active = EditFiles { exists: files.exists || created, ..files.clone() }
+    let up = compose_args(active, dir)
     for arg in ["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "180"] { up.push(arg.clone()) }
     if policy.mode == "tags" {
         up.push("--no-deps")
@@ -108,35 +143,41 @@ priv fn apply_edit(p: Paths, policy: EditPolicy, host: HostTarget, files: EditFi
 }
 
 priv fn run_edit(p: Paths, policy: EditPolicy, host: HostTarget, root: str, job: blood_fleet_ui.Edit) -> blood_fleet_ui.Edit
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, RepoRead, HostGuard } fails { OpsError }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, RepoRead, HostGuard } fails { OpsError }
 {
     if !is_nonce(job.id) { fail invalid() }
-    let files = read_project(root, host, policy.stack)?
+    let target = if job.stack.is_empty() { policy.stack.clone() } else { job.stack.clone() }
+    let mode = if job.mode.is_empty() { policy.mode.clone() } else { job.mode.clone() }
+    let scope = scoped_editor(policy, target, mode)?
+    let files = read_project(root, host, scope.stack)?
     let work = p.runtime
     let reply = blood_fleet_ui.Edit { id: job.id.clone() }
     if job.phase == "open" {
         discard_file("$work/approved")
+        put_text("$work/scope", "$target $mode")?
         put_text("$work/base-file", files.file)?
+        put_text("$work/base-source", env_label(files))?
         put_text("$work/base-yaml", files.compose)?
         put_text("$work/base-env", files.env)?
         reply.phase = "ready"
-        if policy.mode == "tags" {
-            reply.tag = version_value(files.env, policy.key)?
-            reply.detail = policy.key.clone()
+        if scope.mode == "tags" {
+            reply.tag = version_value(files.env, scope.key)?
+            reply.detail = scope.key.clone()
         } else {
             if !shareable_yaml(files.compose) { fail invalid() }
+            reply.env_label = env_label(files)
             reply.compose = files.compose.clone()
             reply.env = editor_env(files.env, "", true)?
         }
     } else {
-        if read_text("$work/session")? != job.detail || age("$work/session") > 330 || !same_project(files, work)? { fail invalid() }
+        if read_text("$work/scope")? != "$target $mode" || read_text("$work/session")? != job.detail || age("$work/session") > 330 || !same_project(files, work)? { fail invalid() }
         consume("$work/session")?
         if job.phase == "preview" {
             discard_file("$work/approved")
-            let plan = try { stage_edit(p, policy, host, files, job)? } catch {
+            let plan = try { stage_edit(p, scope, host, files, job)? } catch {
                 OpsError { .. } => {
                     put_text("$work/session", job.id)?
-                    return blood_fleet_ui.Edit { id: job.id.clone(), phase: "invalid", detail: "No valid change. Check the tag, project syntax and version variable." }
+                    return blood_fleet_ui.Edit { id: job.id.clone(), phase: "invalid", detail: "No valid change. Check Compose syntax, environment settings and any inline credentials." }
                 }
             }
             reply.phase = "review"
@@ -145,7 +186,7 @@ priv fn run_edit(p: Paths, policy: EditPolicy, host: HostTarget, root: str, job:
         } else if job.phase == "apply" {
             if read_text("$work/approved")? != job.detail { fail invalid() }
             consume("$work/approved")?
-            let problem = apply_edit(p, policy, host, files, job.id)?
+            let problem = apply_edit(p, scope, host, files, job.id)?
             if !problem.is_empty() { return blood_fleet_ui.Edit { id: job.id.clone(), phase: "error", detail: problem } }
             return blood_fleet_ui.Edit { id: job.id.clone(), phase: "done", detail: "Updated. Compose confirmed the services are running or healthy." }
         } else { fail invalid() }

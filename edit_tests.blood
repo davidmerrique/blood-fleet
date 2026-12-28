@@ -132,3 +132,42 @@ test "hosted editor rehearsal keeps failed pulls off disk and applies only revie
         }
     }
 }
+
+test "host-wide editing retains a single scoped tag action" {
+    let policy = EditPolicy { stack: "*", key: "demo:APP_VERSION", mode: "files" }
+    assert edit_modes(policy, "demo") == "both"
+    assert edit_modes(policy, "docs") == "files"
+    assert edit_modes(policy, "../demo").is_empty()
+    assert scoped_editor(policy, "demo", "tags")?.key == "APP_VERSION"
+    assert scoped_editor(policy, "docs", "files")?.stack == "docs"
+    let rejected = try { let _ = scoped_editor(policy, "docs", "tags")?; false } catch { OpsError { .. } => true }
+    assert rejected
+    assert shareable_yaml("env_file:\n  - /etc/secrets/docs.env\n# https://example.org\n")
+    assert !shareable_yaml("URL: https://user:pass@example.org")
+    assert !shareable_yaml("URL: https://example.org?private=yes")
+    assert shareable_yaml("fetch('http://localhost/health').then(r=>r.ok?0:1)")
+}
+
+test "file drafts cannot move between projects and opening never creates an env file" {
+    provide { std.sys.Host, LiveRepoRead, MountHealthy } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-draft-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("test")?
+        std.sys.Fs.make_dir_all("$root/work")?
+        for stack in ["one", "two"] {
+            let dir = "$root/stacks/$stack"
+            std.sys.Fs.make_dir_all(dir)?
+            put_text("$dir/compose.yaml", "services:\n  web:\n    image: example/web:latest\n")?
+        }
+        let p = Paths { state: root.clone(), runtime: "$root/work", keys: root.clone(), assets: root.clone(), authority: RP }
+        let policy = EditPolicy { stack: "*", mode: "files", key: "_" }
+        let job = blood_fleet_ui.Edit { stack: "one", mode: "files", phase: "open", id: nonce()? }
+        let opened = run_edit(p, policy, .Primary, root, job)?
+        assert opened.env.is_empty() && opened.env_label == ".env (new)"
+        assert !path_exists("$root/stacks/one/.env")
+        let other = blood_fleet_ui.Edit { stack: "two", mode: "files", phase: "preview", id: nonce()?, detail: opened.id.clone(), compose: opened.compose.clone(), env: "KEY=value" }
+        let blocked = try { let _ = run_edit(p, policy, .Primary, root, other)?; false } catch { OpsError { .. } => true }
+        assert blocked
+        assert read_text("$root/work/session")? == job.id
+    }
+}

@@ -364,8 +364,11 @@ priv fn draw_details(s: State, st: StackView, idx: u64, mut v: web.View<Msg>) {
             if s.overview.live {
                 action("Logs", "logs", .ViewLogs(idx), st.name, mut v)
                 action("Releases", "tag", .ViewReleases(idx), st.name, mut v)
-                if !st.editor.is_empty() {
-                    action(if st.editor == "tags" { "Change tag" } else { "Edit files" }, "", .EditStack(idx), st.name, mut v)
+                if st.editor == "tags" || st.editor == "both" {
+                    action("Change tag", "", .EditStack(idx, true), st.name, mut v)
+                }
+                if st.editor == "files" || st.editor == "both" {
+                    action("Edit files", "", .EditStack(idx, false), st.name, mut v)
                 }
             }
             if !s.overview.observe {
